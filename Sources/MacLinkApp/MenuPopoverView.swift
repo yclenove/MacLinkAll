@@ -25,6 +25,29 @@ struct MenuPopoverView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
 
+            if let alert = controller.persistentAlertMessage {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(alert)
+                        .font(.caption)
+                        .lineLimit(3)
+                    Spacer()
+                    Button(action: { controller.dismissPersistentAlert() }) {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("关闭告警")
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.red.opacity(0.12))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
+            }
+
             if let toast = controller.toastMessage {
                 HStack(spacing: 6) {
                     Image(systemName: "info.circle.fill")
@@ -350,6 +373,54 @@ struct MenuPopoverView: View {
                                 .controlSize(.small)
                                 .buttonStyle(.borderedProminent)
                         }
+
+                        Divider()
+                            .padding(.vertical, 2)
+
+                        Toggle("仅允许已信任设备连接（严格白名单）", isOn: Binding(
+                            get: { controller.settings.link.requireTrustedPeersOnly },
+                            set: {
+                                controller.settings.link.requireTrustedPeersOnly = $0
+                                controller.saveAndApplySettings()
+                            }
+                        ))
+                        .font(.caption)
+
+                        if !controller.settings.trustedPeers.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("已信任设备（\(controller.settings.trustedPeers.count)）")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                ForEach(controller.settings.trustedPeers.sorted(by: { $0.value < $1.value }), id: \.key) { peerID, peerName in
+                                    HStack {
+                                        Text(peerName)
+                                            .font(.caption)
+                                            .lineLimit(1)
+                                        Spacer()
+                                        Button("撤销") {
+                                            controller.revokeTrustedPeer(peerID: peerID)
+                                        }
+                                        .controlSize(.mini)
+                                        .foregroundStyle(.red)
+                                    }
+                                }
+                            }
+                        }
+
+                        HStack(spacing: 6) {
+                            Button("忘记全部设备并轮换配对码") {
+                                controller.forgetTrustedPeers()
+                            }
+                            .controlSize(.small)
+                            .foregroundStyle(.red)
+                            Spacer()
+                            if !controller.settings.link.revokedPeerIDs.isEmpty {
+                                Button("解除吊销(\(controller.settings.link.revokedPeerIDs.count))") {
+                                    controller.clearRevokedPeers()
+                                }
+                                .controlSize(.small)
+                            }
+                        }
                     }
                     .padding(4)
                 }
@@ -370,7 +441,7 @@ struct MenuPopoverView: View {
                             )) {
                                 Text("自动择优（雷雳 > 有线 > Wi-Fi，自动回退）").tag("")
                                 ForEach(controller.interfaces) { iface in
-                                    Text("\(iface.tier.chineseLabel) · \(iface.name) (\(iface.address))")
+                                    Text("\(iface.tier.chineseLabel) · \(iface.name) (\(iface.isIPv6 ? "IPv6 " : "")\(iface.address))")
                                         .tag(iface.name)
                                 }
                             }

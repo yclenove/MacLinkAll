@@ -30,8 +30,9 @@ enum KeychainHelper {
         }
         guard status == errSecSuccess,
               let data = result as? Data,
-              let str = String(data: data, encoding: .utf8) else {
-            return .failed(status)
+              let str = String(data: data, encoding: .utf8),
+              !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .failed(status == errSecSuccess ? errSecDecode : status)
         }
         return .found(str)
     }

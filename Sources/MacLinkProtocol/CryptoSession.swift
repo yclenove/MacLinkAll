@@ -44,8 +44,20 @@ public enum PairingCrypto {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    public static func derivePairingKey(from pairingCode: String) -> SymmetricKey {
-        let normalized = pairingCode.trimmingCharacters(in: .whitespacesAndNewlines)
+    public static func normalizedPairingCode(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func isValidPairingCode(_ raw: String) -> Bool {
+        !normalizedPairingCode(raw).isEmpty
+    }
+
+    public static func derivePairingKey(from pairingCode: String) throws -> SymmetricKey {
+        let normalized = normalizedPairingCode(pairingCode)
+        // S0-A fix: NEVER derive a pairing key from an empty or whitespace-only credential!
+        guard !normalized.isEmpty else {
+            throw MacLinkError.authenticationFailed
+        }
         var material = Data("MacLinkAll-v1-Pairing:".utf8)
         material.append(Data(normalized.utf8))
         let digest = SHA256.hash(data: material)
@@ -69,11 +81,11 @@ public enum PairingCrypto {
     public static func makeClientInit(
         identity: PeerIdentity,
         pairingCode: String
-    ) -> (message: HandshakeInitMessage, privateKey: Curve25519.KeyAgreement.PrivateKey) {
+    ) throws -> (message: HandshakeInitMessage, privateKey: Curve25519.KeyAgreement.PrivateKey) {
+        let pairingKey = try derivePairingKey(from: pairingCode)
         let privateKey = Curve25519.KeyAgreement.PrivateKey()
         let publicKeyData = privateKey.publicKey.rawRepresentation
         let clientNonce = randomBytes(count: 16)
-        let pairingKey = derivePairingKey(from: pairingCode)
 
         let authInput = clientAuthTranscript(
             publicKey: publicKeyData,
@@ -99,7 +111,7 @@ public enum PairingCrypto {
               clientMsg.ephemeralPublicKey.count == 32 else {
             throw MacLinkError.invalidPayload("Malformed handshake init key or nonce")
         }
-        let pairingKey = derivePairingKey(from: pairingCode)
+        let pairingKey = try derivePairingKey(from: pairingCode)
         let expectedInput = clientAuthTranscript(
             publicKey: clientMsg.ephemeralPublicKey,
             clientNonce: clientMsg.clientNonce,
@@ -165,7 +177,7 @@ public enum PairingCrypto {
               acceptMsg.ephemeralPublicKey.count == 32 else {
             throw MacLinkError.invalidPayload("Malformed handshake accept key or nonce")
         }
-        let pairingKey = derivePairingKey(from: pairingCode)
+        let pairingKey = try derivePairingKey(from: pairingCode)
         let expectedServerInput = serverAuthTranscript(
             serverPublicKey: acceptMsg.ephemeralPublicKey,
             serverNonce: acceptMsg.serverNonce,

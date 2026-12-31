@@ -31,6 +31,8 @@ final class AppController: ObservableObject {
     @Published var interfaces: [LocalInterfaceInfo] = []
     @Published var history: [ClipboardHistoryItem] = []
     @Published var toastMessage: String?
+    /// S2 + S0-A: Persistent error/warning banner that does NOT auto-dismiss after 5s when popover is closed!
+    @Published var persistentAlertMessage: String?
     @Published var launchAtLogin: Bool = false
     @Published var remotePeerStatus: PeerStatusPayload?
     @Published var selectedTab: Int = 0
@@ -50,6 +52,7 @@ final class AppController: ObservableObject {
     private var toastClearTask: Task<Void, Never>?
 
     var onIconStateChanged: ((ConnectionState) -> Void)?
+    var onAlertStateChanged: ((Bool) -> Void)?
 
     var isConnected: Bool {
         if case .connected = connectionState { return true }
@@ -62,18 +65,22 @@ final class AppController: ObservableObject {
         self.draftPairingCode = loaded.link.pairingCode
         self.draftManualPeerHost = loaded.link.manualPeerHost
 
-        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.3"
+        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.4"
         self.appVersionLabel = "v\(shortVer)"
 
         let deviceName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         let osVer = ProcessInfo.processInfo.operatingSystemVersionString
         let identity = PeerIdentity(peerID: loaded.localPeerID, deviceName: deviceName, osVersion: osVer)
         self.localIdentity = identity
-        self.linkManager = LinkManager(localIdentity: identity, config: loaded.link)
+        self.linkManager = LinkManager(
+            localIdentity: identity,
+            config: loaded.link,
+            concealedSyncEnabled: loaded.clipboard.syncConcealedPasswords
+        )
         self.clipboardEngine = ClipboardEngine(localPeerID: loaded.localPeerID, settings: loaded.clipboard)
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
         if let kcWarn {
-            self.toastMessage = kcWarn
+            self.persistentAlertMessage = kcWarn
         }
 
         wireCallbacks()
@@ -85,6 +92,7 @@ final class AppController: ObservableObject {
         clipboardEngine.start()
         applyBLEConfig()
         applyHotkeyConfig()
+        onAlertStateChanged?(persistentAlertMessage != nil)
 
         lifecycleCoordinator = SystemLifecycleCoordinator(
             onWillSleep: { [weak self] in
@@ -118,7 +126,8 @@ final class AppController: ObservableObject {
 
     func refreshSystemStateAsync() {
         Task.detached(priority: .utility) { [weak self] in
-            let ifaces = NetworkInterfaceInspector.activeInterfaces()
+            // S2 fix: include non-link-local IPv6 interfaces alongside IPv4
+            let ifaces = NetworkInterfaceInspector.activeInterfaces(includeIPv6: true)
             let diag = UniversalClipboardDecoupler.inspect()
             await MainActor.run { [weak self] in
                 self?.interfaces = ifaces
@@ -128,12 +137,15 @@ final class AppController: ObservableObject {
     }
 
     func saveAndApplySettings() {
-        _ = settings.save()
+        // S0-03 fix: apply clipboard & concealed sync policy IMMEDIATELY BEFORE any synchronous Keychain/disk I/O!
+        settings.link.trustedPeerIDs = Set(settings.trustedPeers.keys)
         clipboardEngine.settings = settings.clipboard
+        linkManager.setConcealedSyncEnabled(settings.clipboard.syncConcealedPasswords)
         linkManager.updateConfig(settings.link)
         applyBLEConfig()
         applyHotkeyConfig()
         broadcastLocalStatus()
+        _ = settings.save(persistPairingCodeToKeychain: false)
     }
 
     func applyDraftPairingCode() {
@@ -143,14 +155,19 @@ final class AppController: ObservableObject {
             return
         }
         settings.link.pairingCode = trimmed
+        // Explicit new pairing code clears prior peer revocations so user can re-pair cleanly
+        settings.link.revokedPeerIDs.removeAll()
+        settings.link.trustedPeerIDs = Set(settings.trustedPeers.keys)
         draftPairingCode = trimmed
-        let status = settings.save()
+        let status = settings.save(persistPairingCodeToKeychain: true)
         clipboardEngine.settings = settings.clipboard
+        linkManager.setConcealedSyncEnabled(settings.clipboard.syncConcealedPasswords)
         linkManager.updateConfig(settings.link)
         if status == errSecSuccess {
+            dismissPersistentAlert()
             showToast("配对码已安全存入钥匙串并重连")
         } else {
-            showToast("钥匙串保存失败（OSStatus \(status)），已按当前配对码重连")
+            setPersistentAlert("钥匙串保存失败（OSStatus \(status)），本次仅内存生效，重启前请修复钥匙串访问权限")
         }
     }
 
@@ -158,29 +175,65 @@ final class AppController: ObservableObject {
         let code = AppSettings.generatePairingCode()
         draftPairingCode = code
         settings.link.pairingCode = code
-        let status = settings.save()
+        settings.link.revokedPeerIDs.removeAll()
+        let status = settings.save(persistPairingCodeToKeychain: true)
         linkManager.updateConfig(settings.link)
         copyPairingCodeToClipboard()
-        if status != errSecSuccess {
-            showToast("已生成并复制配对码，但钥匙串写入返回 \(status)")
+        if status == errSecSuccess {
+            dismissPersistentAlert()
+        } else {
+            setPersistentAlert("已生成并复制配对码，但钥匙串写入失败（OSStatus \(status)），重启后将无法持久化")
         }
     }
 
-    /// S0-05 fix: routes through `clipboardEngine.writeLocalOnlySecret` so pairing code NEVER enters history or sync!
+    /// S0-05: routes through `clipboardEngine.writeLocalOnlySecret` so pairing code NEVER enters history or sync!
     func copyPairingCodeToClipboard() {
         clipboardEngine.writeLocalOnlySecret(draftPairingCode)
         showToast("已仅在本机复制配对码（不会记入历史或发往对端）")
     }
 
-    /// S1-12 fix: forgetting trusted peers rotates pairing code & disconnects so old peer cannot silently reconnect!
+    /// S1-12 fix: revokes a single trusted peer permanently in `revokedPeerIDs`, persists to UserDefaults, and disconnects!
+    func revokeTrustedPeer(peerID: String) {
+        let name = settings.trustedPeers.removeValue(forKey: peerID) ?? peerID
+        settings.link.trustedPeerIDs = Set(settings.trustedPeers.keys)
+        settings.link.revokedPeerIDs.insert(peerID)
+        _ = settings.save(persistPairingCodeToKeychain: false)
+        linkManager.updateConfig(settings.link)
+        showToast("已撤销设备「\(name)」的连接授权（需重新配对才可连回）")
+    }
+
+    /// S1-12 fix: revokes ALL trusted/connected peers, persists `revokedPeerIDs`, rotates pairing code,
+    /// and STRICTLY verifies Keychain save status (never falsely claiming success on Keychain error!).
     func forgetTrustedPeers() {
+        for peerID in settings.trustedPeers.keys {
+            settings.link.revokedPeerIDs.insert(peerID)
+        }
+        if case .connected(let currentPeerID, _, _, _, _) = connectionState {
+            settings.link.revokedPeerIDs.insert(currentPeerID)
+        }
         settings.trustedPeers.removeAll()
+        settings.link.trustedPeerIDs.removeAll()
+
         let newCode = AppSettings.generatePairingCode()
         settings.link.pairingCode = newCode
         draftPairingCode = newCode
-        _ = settings.save()
+
+        let status = settings.save(persistPairingCodeToKeychain: true)
         linkManager.updateConfig(settings.link)
-        showToast("已撤销信任设备并轮换新配对码")
+
+        if status == errSecSuccess {
+            dismissPersistentAlert()
+            showToast("已撤销全部设备并安全轮换新配对码")
+        } else {
+            setPersistentAlert("已吊销所有旧设备授权阻止重连，但新配对码写入钥匙串失败（OSStatus \(status)），请检查钥匙串权限")
+        }
+    }
+
+    func clearRevokedPeers() {
+        settings.link.revokedPeerIDs.removeAll()
+        _ = settings.save(persistPairingCodeToKeychain: false)
+        linkManager.updateConfig(settings.link)
+        showToast("已清空设备吊销名单，允许重新配对")
     }
 
     func applyDraftManualPeerHost() {
@@ -220,7 +273,7 @@ final class AppController: ObservableObject {
                     self.showToast(targetDisable ? "已关闭苹果通用剪贴板（保留通用控制）" : "已恢复苹果通用剪贴板")
                     self.broadcastLocalStatus()
                 case .failure(let err):
-                    self.showToast(err.localizedDescription)
+                    self.setPersistentAlert(err.localizedDescription)
                 }
             }
         }
@@ -230,10 +283,12 @@ final class AppController: ObservableObject {
         let state = clipboardEngine.probeClipboardAccess()
         clipboardAccessState = state
         switch state {
-        case .readable(let msg), .restricted(let msg):
+        case .readable(let msg):
             showToast(msg)
+        case .restricted(let msg):
+            setPersistentAlert(msg)
         case .unknown:
-            showToast("当前剪贴板为空，请先在任意应用复制一段文字再点测试")
+            showToast("当前剪贴板为空或为非标准私有格式，请先复制一段普通文字再点测试")
         }
     }
 
@@ -253,7 +308,7 @@ final class AppController: ObservableObject {
             launchAtLogin = (SMAppService.mainApp.status == .enabled)
         } catch {
             launchAtLogin = (SMAppService.mainApp.status == .enabled)
-            showToast("开机自启设置失败：\(error.localizedDescription)")
+            setPersistentAlert("开机自启设置失败：\(error.localizedDescription)")
         }
     }
 
@@ -291,7 +346,7 @@ final class AppController: ObservableObject {
 
     func sendDirectFileDrop(urls: [URL]) {
         guard !urls.isEmpty else { return }
-        // S0-06 fix: capture exact target peerID BEFORE packing so files can NEVER mis-deliver to a different Mac!
+        // S0-06: capture exact target peerID BEFORE packing so files can NEVER mis-deliver to a different Mac
         guard case .connected(let targetPeerID, let targetPeerName, _, _, _) = connectionState else {
             showToast("未连接到对端 Mac，无法直传文件")
             return
@@ -339,7 +394,7 @@ final class AppController: ObservableObject {
                             guard let self else { return }
                             if !queued {
                                 self.finishDropTracking(transferID: transferID)
-                                self.showToast("直传已安全取消：打包期间对端断开或切换了设备")
+                                self.setPersistentAlert("直传已安全取消（\(names)）：打包期间对端断开或切换了设备")
                                 return
                             }
                             self.showToast("正在流式发送 \(names) (\(sizeStr)) → \(targetPeerName)…")
@@ -351,12 +406,12 @@ final class AppController: ObservableObject {
                         }
                     },
                     onTransferTerminated: { [weak self] completedNormally in
-                        // S1-11 fix: clear activeDropIDs immediately if connection drops mid-stream before ACK timer starts!
+                        // S1-11: clear activeDropIDs immediately if connection drops or send stalls before ACK timer starts
                         guard !completedNormally else { return }
                         Task { @MainActor [weak self] in
                             guard let self, self.activeDropIDs.contains(transferID) else { return }
                             self.finishDropTracking(transferID: transferID)
-                            self.showToast("直传中断（\(names)）：连接断开或读取失败")
+                            self.setPersistentAlert("直传中断（\(names)）：连接断开、读取失败或发送停滞超时")
                         }
                     }
                 )
@@ -365,7 +420,7 @@ final class AppController: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.finishDropTracking(transferID: transferID)
-                    self.showToast("直传打包失败：\(error.localizedDescription)")
+                    self.setPersistentAlert("直传打包失败：\(error.localizedDescription)")
                 }
             }
         }
@@ -379,6 +434,16 @@ final class AppController: ObservableObject {
             guard !Task.isCancelled else { return }
             self?.toastMessage = nil
         }
+    }
+
+    func setPersistentAlert(_ message: String) {
+        persistentAlertMessage = message
+        onAlertStateChanged?(true)
+    }
+
+    func dismissPersistentAlert() {
+        persistentAlertMessage = nil
+        onAlertStateChanged?(false)
     }
 
     // MARK: - Wiring & Private Helpers
@@ -397,7 +462,7 @@ final class AppController: ObservableObject {
             guard !Task.isCancelled, let self else { return }
             if self.activeDropIDs.contains(transferID) {
                 self.finishDropTracking(transferID: transferID)
-                self.showToast("等待对端签收超时（\(label)），请检查对端下载目录")
+                self.setPersistentAlert("等待对端签收超时（\(label)），请检查对端下载目录")
             }
         }
     }
@@ -421,6 +486,7 @@ final class AppController: ObservableObject {
             self?.linkManager.cancelConcealedClipboardTransfers()
         }
         clipboardEngine.activeRemotePeerIDProvider = { [weak self] in
+            // S2-B: reads non-blocking cached active summary (never blocks MainActor on network I/O queue!)
             self?.linkManager.activeConnectionSummary?.peerID
         }
     }
@@ -462,6 +528,8 @@ final class AppController: ObservableObject {
 
     private func handleIncomingFileDrop(_ drop: ReceivedFileDrop) {
         let maxPayloadBytes = UInt64(settings.clipboard.maxArchiveMB) * 1024 * 1024
+        // S0-09 fix: bind ACK target strictly to `drop.authenticatedPeerID` (verified by X25519/AES-GCM handshake!)
+        let authedSenderPeerID = drop.authenticatedPeerID
         fileWorkQueue.async { [weak self] in
             guard let self else {
                 try? FileManager.default.removeItem(at: drop.archiveURL)
@@ -488,7 +556,7 @@ final class AppController: ObservableObject {
                 let savedPath = extracted.count == 1 ? extracted[0].path : destDir.path
                 self.linkManager.sendFileDropAck(
                     FileDropAckPayload(transferID: drop.offer.transferID, succeeded: true, savedPath: savedPath),
-                    targetPeerID: drop.offer.originPeerID
+                    targetPeerID: authedSenderPeerID
                 )
                 let names = drop.offer.topLevelNames.joined(separator: ", ")
                 Task { @MainActor [weak self] in
@@ -501,10 +569,10 @@ final class AppController: ObservableObject {
                         succeeded: false,
                         errorMessage: error.localizedDescription
                     ),
-                    targetPeerID: drop.offer.originPeerID
+                    targetPeerID: authedSenderPeerID
                 )
                 Task { @MainActor [weak self] in
-                    self?.showToast("直传文件落盘失败：\(error.localizedDescription)")
+                    self?.setPersistentAlert("直传文件落盘失败：\(error.localizedDescription)")
                 }
             }
         }
@@ -518,9 +586,10 @@ extension AppController: LinkManagerDelegate {
             self.connectionState = state
             self.onIconStateChanged?(state)
             if case .connected(let peerID, let peerName, _, _, _) = state {
-                if self.settings.trustedPeers[peerID] != peerName {
+                if self.settings.trustedPeers[peerID] != peerName || !self.settings.link.trustedPeerIDs.contains(peerID) {
                     self.settings.trustedPeers[peerID] = peerName
-                    _ = self.settings.save()
+                    self.settings.link.trustedPeerIDs.insert(peerID)
+                    _ = self.settings.save(persistPairingCodeToKeychain: false)
                 }
                 self.broadcastLocalStatus()
             }
@@ -552,13 +621,12 @@ extension AppController: LinkManagerDelegate {
     nonisolated func linkManager(_ manager: LinkManager, didReceiveFileDropAck ack: FileDropAckPayload) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            // S1-11 fix: ignore duplicate or unknown late ACKs cleanly
             guard self.activeDropIDs.contains(ack.transferID) else { return }
             self.finishDropTracking(transferID: ack.transferID)
             if ack.succeeded {
                 self.showToast("对端已无损签收直传文件")
             } else {
-                self.showToast("对端签收失败：\(ack.errorMessage ?? "未知错误")")
+                self.setPersistentAlert("对端签收失败：\(ack.errorMessage ?? "未知错误")")
             }
         }
     }

@@ -295,6 +295,12 @@ public enum DirectoryArchive {
         }
 
         let canonicalStaging = stagingDir.resolvingSymlinksInPath().standardizedFileURL
+        let stagingFD = Darwin.open(canonicalStaging.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard stagingFD >= 0 else {
+            throw MacLinkError.ioFailure("Failed to open staging directory (errno \(errno))")
+        }
+        defer { Darwin.close(stagingFD) }
+
         let inHandle = try FileHandle(forReadingFrom: archiveURL)
         defer { try? inHandle.close() }
 
@@ -324,12 +330,53 @@ public enum DirectoryArchive {
         var topLevelOrder: [String] = []
         var seenTop: Set<String> = []
         var seenNormalizedPaths: Set<String> = []
-        var deferredDirPermissions: [(url: URL, mode: Int)] = []
+        /// Exact relative paths created explicitly via directory entries vs implicitly as ancestor directories of files.
+        var explicitDirectoryPaths: Set<String> = []
+        var implicitDirectoryPaths: Set<String> = []
+        var deferredDirPermissions: [(components: [String], mode: mode_t)] = []
+
+        /// Opens/creates ancestor directory chain strictly via `openat(O_DIRECTORY | O_NOFOLLOW)` + `mkdirat`,
+        /// guaranteeing ZERO intermediate symlink traversal and kernel-level detection of APFS Unicode case-folding collisions!
+        func openParentDirectoryFD(for ancestors: [String]) throws -> Int32 {
+            var currentFD = Darwin.dup(stagingFD)
+            guard currentFD >= 0 else {
+                throw MacLinkError.ioFailure("dup stagingFD failed (errno \(errno))")
+            }
+            var prefix = ""
+            for comp in ancestors {
+                prefix = prefix.isEmpty ? comp : "\(prefix)/\(comp)"
+                let mkRes = Darwin.mkdirat(currentFD, comp, 0o755)
+                if mkRes == 0 {
+                    implicitDirectoryPaths.insert(prefix)
+                } else if errno == EEXIST {
+                    // Only reuse an already-created directory if it was registered under this exact path (blocks Unicode alias merging!)
+                    guard explicitDirectoryPaths.contains(prefix) || implicitDirectoryPaths.contains(prefix) else {
+                        Darwin.close(currentFD)
+                        throw MacLinkError.unsafeArchivePath("File system directory collision on ancestor: \(prefix)")
+                    }
+                } else {
+                    let err = errno
+                    Darwin.close(currentFD)
+                    throw MacLinkError.ioFailure("mkdirat failed for \(prefix) (errno \(err))")
+                }
+
+                let nextFD = Darwin.openat(currentFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                Darwin.close(currentFD)
+                guard nextFD >= 0 else {
+                    if errno == ELOOP || errno == ENOTDIR {
+                        throw MacLinkError.unsafeArchivePath("Non-directory or symlink component in path: \(prefix)")
+                    }
+                    throw MacLinkError.ioFailure("openat failed for \(prefix) (errno \(errno))")
+                }
+                currentFD = nextFD
+            }
+            return currentFD
+        }
 
         for _ in 0..<entryCount {
             let meta = [UInt8](try readExact(7))
             let typeByte = meta[0]
-            let mode = Int(FrameCodec.readUInt16BE(meta, offset: 1) & 0o777)
+            let mode = mode_t(FrameCodec.readUInt16BE(meta, offset: 1) & 0o777)
             let pathLen = Int(FrameCodec.readUInt32BE(meta, offset: 3))
             guard pathLen > 0, pathLen <= MacLinkConstants.maxArchivePathLength else {
                 throw MacLinkError.unsafeArchivePath("<invalid-length>")
@@ -360,7 +407,13 @@ public enum DirectoryArchive {
                 throw MacLinkError.unsafeArchivePath(safePath)
             }
 
-            if let firstComp = safePath.split(separator: "/").first.map(String.init), !seenTop.contains(firstComp) {
+            let components = safePath.split(separator: "/").map(String.init)
+            guard let leafName = components.last else {
+                throw MacLinkError.unsafeArchivePath(safePath)
+            }
+            let ancestors = Array(components.dropLast())
+
+            if let firstComp = components.first, !seenTop.contains(firstComp) {
                 seenTop.insert(firstComp)
                 topLevelOrder.append(firstComp)
             }
@@ -369,15 +422,37 @@ public enum DirectoryArchive {
                 guard dataLen == 0 else {
                     throw MacLinkError.invalidPayload("Directory entry has non-zero payload")
                 }
-                // Create writable (0755) while populating children; restore original mode bottom-up afterwards
-                try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
-                deferredDirPermissions.append((targetURL, mode))
+                let parentFD = try openParentDirectoryFD(for: ancestors)
+                defer { Darwin.close(parentFD) }
+
+                // S0-08 fix (complete): kernel-exclusive `mkdirat` rejects APFS Unicode case-folding directory collisions (e.g. σ vs ς)!
+                let mkRes = Darwin.mkdirat(parentFD, leafName, 0o755)
+                if mkRes == 0 {
+                    explicitDirectoryPaths.insert(safePath)
+                } else if errno == EEXIST {
+                    // Only permit reusing if this EXACT path was previously created implicitly for an earlier child entry
+                    guard implicitDirectoryPaths.contains(safePath) && !explicitDirectoryPaths.contains(safePath) else {
+                        throw MacLinkError.unsafeArchivePath("File system collision on directory path: \(safePath)")
+                    }
+                    let verifyFD = Darwin.openat(parentFD, leafName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                    guard verifyFD >= 0 else {
+                        throw MacLinkError.unsafeArchivePath("Directory collision with non-directory: \(safePath)")
+                    }
+                    Darwin.close(verifyFD)
+                    explicitDirectoryPaths.insert(safePath)
+                } else {
+                    throw MacLinkError.ioFailure("Failed to create directory \(safePath) (errno \(errno))")
+                }
+                deferredDirPermissions.append((components, mode))
             } else if typeByte == entryTypeFile {
-                try fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                // S0-08 fix: POSIX O_CREAT | O_EXCL | O_NOFOLLOW guarantees APFS kernel prevents ANY Unicode case-folding / NFD / symlink overwrite!
-                let fd = Darwin.open(targetURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+                let parentFD = try openParentDirectoryFD(for: ancestors)
+                defer { Darwin.close(parentFD) }
+
+                // S0-08 fix: POSIX `openat(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW)` guarantees APFS kernel prevents
+                // ANY Unicode case-folding / NFD / intermediate-or-leaf symlink overwrite!
+                let fd = Darwin.openat(parentFD, leafName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
                 guard fd >= 0 else {
-                    if errno == EEXIST {
+                    if errno == EEXIST || errno == ELOOP || errno == EISDIR {
                         throw MacLinkError.unsafeArchivePath("File system collision on path: \(safePath)")
                     }
                     throw MacLinkError.ioFailure("Failed to create file \(safePath) (errno \(errno))")
@@ -393,18 +468,33 @@ public enum DirectoryArchive {
                     }
                     remaining -= copied
                 }
+                _ = Darwin.fchmod(fd, mode)
                 try outFile.close()
-                try? fm.setAttributes([.posixPermissions: mode], ofItemAtPath: targetURL.path)
             } else {
                 throw MacLinkError.invalidPayload("Unknown archive entry type \(typeByte)")
             }
         }
 
-        // Restore directory permissions bottom-up (deepest paths first) so read-only folders never block child creation
-        for item in deferredDirPermissions.sorted(by: { $0.url.path.count > $1.url.path.count }) {
-            try? fm.setAttributes([.posixPermissions: item.mode], ofItemAtPath: item.url.path)
+        // Restore directory permissions bottom-up via `openat(O_DIRECTORY | O_NOFOLLOW)` + `fchmod` (deepest paths first)
+        for item in deferredDirPermissions.sorted(by: { $0.components.count > $1.components.count }) {
+            var curFD = Darwin.dup(stagingFD)
+            guard curFD >= 0 else { continue }
+            var ok = true
+            for comp in item.components {
+                let nextFD = Darwin.openat(curFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                Darwin.close(curFD)
+                if nextFD < 0 {
+                    ok = false
+                    break
+                }
+                curFD = nextFD
+            }
+            if ok {
+                _ = Darwin.fchmod(curFD, item.mode)
+                Darwin.close(curFD)
+            }
         }
-        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stagingDir.path)
+        _ = Darwin.fchmod(stagingFD, 0o755)
 
         // Ensure unique final destination (zero same-second overwrite)
         let finalRoot = uniqueDestinationDirectory(for: destinationRoot)

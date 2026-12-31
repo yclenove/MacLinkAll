@@ -14,8 +14,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="MacLinkAll"
 BUNDLE_ID="dev.maclinkall.app"
-VERSION="0.1.3"
-BUILD_NUM="4"
+VERSION="0.1.4"
+BUILD_NUM="5"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 FINAL_APP="$DIST_DIR/$APP_NAME.app"
 
@@ -47,8 +47,54 @@ while [[ $# -gt 0 ]]; do
 done
 
 mkdir -p "$DIST_DIR"
+LOCK_DIR="$DIST_DIR/.bundle.lock"
+LOCK_ACQUIRED=0
+STAGE_TMP=""
+BACKUP_DIR=""
+SWAPPED_OLD=0
+SWAP_COMMITTED=0
+
+cleanup_on_exit() {
+  local rc="${1:-$?}"
+  trap - EXIT INT TERM
+  # S1-14 fix: if interrupted or failed between moving old app out and moving new app in, restore old app cleanly!
+  if [[ "$SWAPPED_OLD" -eq 1 && "$SWAP_COMMITTED" -eq 0 && -n "$BACKUP_DIR" && -d "$BACKUP_DIR/$APP_NAME.app" ]]; then
+    if [[ ! -e "$FINAL_APP" ]]; then
+      if mv "$BACKUP_DIR/$APP_NAME.app" "$FINAL_APP"; then
+        echo "[bundle] Restored previous $FINAL_APP after interrupted/failed swap." >&2
+        rm -rf "$BACKUP_DIR"
+      else
+        echo "[bundle] CRITICAL: Rollback failed; previous app preserved at $BACKUP_DIR/$APP_NAME.app" >&2
+      fi
+    else
+      echo "[bundle] CRITICAL: Both $FINAL_APP and backup exist; backup preserved at $BACKUP_DIR/$APP_NAME.app" >&2
+    fi
+  elif [[ "$SWAP_COMMITTED" -eq 1 && -n "$BACKUP_DIR" ]]; then
+    rm -rf "$BACKUP_DIR"
+  elif [[ "$SWAPPED_OLD" -eq 0 && -n "$BACKUP_DIR" ]]; then
+    rm -rf "$BACKUP_DIR"
+  fi
+  if [[ -n "$STAGE_TMP" ]]; then
+    rm -rf "$STAGE_TMP"
+  fi
+  if [[ "$LOCK_ACQUIRED" -eq 1 ]]; then
+    rm -rf "$LOCK_DIR"
+  fi
+  exit "$rc"
+}
+
+trap 'cleanup_on_exit $?' EXIT
+trap 'cleanup_on_exit 130' INT
+trap 'cleanup_on_exit 143' TERM
+
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+  echo "[bundle] ERROR: Another bundle.sh build is currently running (lock exists: $LOCK_DIR)" >&2
+  exit 1
+fi
+LOCK_ACQUIRED=1
+echo "$$" > "$LOCK_DIR/pid"
+
 STAGE_TMP="$(mktemp -d "$DIST_DIR/.stage-XXXXXX")"
-trap 'rm -rf "$STAGE_TMP"' EXIT
 
 APP_BUNDLE="$STAGE_TMP/$APP_NAME.app"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
@@ -202,23 +248,17 @@ if [[ "$NO_SIGN" -eq 0 ]]; then
   codesign -dv "$APP_BUNDLE" 2>&1 | grep -E "Authority|Identifier|Signature" || true
 fi
 
-# S1-14 fix: keep backup OUTSIDE $STAGE_TMP so EXIT trap never deletes backup on rollback failure!
-BACKUP_APP="$DIST_DIR/.prev-$APP_NAME-$$.app"
+# S1-14 fix: unique per-run backup directory (never PID-reused, never deletes prior failed backups) + trap-protected atomic swap
+BACKUP_DIR="$(mktemp -d "$DIST_DIR/.backup-XXXXXX")"
 if [[ -d "$FINAL_APP" ]]; then
-  rm -rf "$BACKUP_APP"
-  mv "$FINAL_APP" "$BACKUP_APP"
+  mv "$FINAL_APP" "$BACKUP_DIR/$APP_NAME.app"
+  SWAPPED_OLD=1
 fi
 if ! mv "$APP_BUNDLE" "$FINAL_APP"; then
-  if [[ -d "$BACKUP_APP" ]]; then
-    if mv "$BACKUP_APP" "$FINAL_APP"; then
-      echo "[bundle] ERROR: Swap failed; previous $FINAL_APP restored cleanly." >&2
-    else
-      echo "[bundle] CRITICAL: Swap & rollback failed; previous app preserved at $BACKUP_APP" >&2
-    fi
-  fi
+  echo "[bundle] ERROR: Failed to move staged app into $FINAL_APP; triggering rollback..." >&2
   exit 1
 fi
-rm -rf "$BACKUP_APP"
+SWAP_COMMITTED=1
 
 echo "[bundle] Done: $FINAL_APP ($(du -sh "$FINAL_APP" | awk '{print $1}'))"
 file "$FINAL_APP/Contents/MacOS/$APP_NAME"

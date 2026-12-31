@@ -37,7 +37,7 @@ public struct LocalInterfaceInfo: Identifiable, Hashable, Codable, Sendable {
 public enum NetworkInterfaceInspector {
     private static let ignoredPrefixes = ["lo", "awdl", "llw", "gif", "stf", "anpi", "ap", "XHC", "pktap", "iptap"]
 
-    public static func activeInterfaces(includeIPv6: Bool = false) -> [LocalInterfaceInfo] {
+    public static func activeInterfaces(includeIPv6: Bool = true, includeLinkLocalIPv6: Bool = false) -> [LocalInterfaceInfo] {
         let scMeta = readSCInterfaceMetadata()
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else {
@@ -78,7 +78,8 @@ public enum NetworkInterfaceInspector {
                             }
                             let cleanIP = rawIP.split(separator: "%").first.map(String.init) ?? rawIP
                             let isV6 = (family == UInt8(AF_INET6))
-                            if !cleanIP.isEmpty && !cleanIP.hasPrefix("127.") && cleanIP != "::1" {
+                            let isLinkLocalV6 = isV6 && cleanIP.lowercased().hasPrefix("fe80:")
+                            if !cleanIP.isEmpty && !cleanIP.hasPrefix("127.") && cleanIP != "::1" && (includeLinkLocalIPv6 || !isLinkLocalV6) {
                                 let dedupKey = "\(name)|\(cleanIP)"
                                 if !seen.contains(dedupKey) {
                                     seen.insert(dedupKey)
@@ -114,11 +115,10 @@ public enum NetworkInterfaceInspector {
         let lowerName = name.lowercased()
         let lowerDisp = (displayName ?? "").lowercased()
 
-        // Thunderbolt / USB4 bridges or Thunderbolt Ethernet interfaces
+        // S2 fix: Only classify interfaces explicitly identified as Thunderbolt / USB4 (avoid over-classifying arbitrary bridgeN)
         if lowerDisp.contains("thunderbolt")
             || lowerDisp.contains("usb4")
-            || lowerDisp.contains("雷雳")
-            || (lowerName.hasPrefix("bridge") && !lowerDisp.contains("docker") && !lowerDisp.contains("vmnet")) {
+            || lowerDisp.contains("雷雳") {
             return .thunderbolt
         }
         if lowerName.hasPrefix("utun")
@@ -143,10 +143,7 @@ public enum NetworkInterfaceInspector {
         if lowerDisp.contains("ethernet") || lowerDisp.contains("lan") || lowerDisp.contains("usb") {
             return .wiredEthernet
         }
-        // Without SCNetworkInterface metadata, do not assume en0 is always Wi-Fi (Mac mini en0 is Ethernet!)
-        if lowerName.hasPrefix("en") {
-            return .wiredEthernet
-        }
+        // Without SystemConfiguration metadata, do NOT blindly assume `en*` is wired Ethernet or `bridge*` is Thunderbolt.
         return .other
     }
 

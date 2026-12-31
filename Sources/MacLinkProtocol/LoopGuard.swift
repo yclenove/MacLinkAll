@@ -72,11 +72,19 @@ public final class LoopGuard: @unchecked Sendable {
 
     /// Marks start of remote-to-local NSPasteboard write (Layer 2 + Layer 3 echo guard).
     public func beginRemoteWrite(contentHash: String, now: Date = Date()) {
+        beginRemoteWrite(contentHashes: [contentHash], now: now)
+    }
+
+    /// Marks start of remote-to-local NSPasteboard write with multiple equivalent hashes (e.g. raw TIFF + transcoded PNG).
+    public func beginRemoteWrite(contentHashes: [String], now: Date = Date()) {
         lock.lock()
         defer { lock.unlock() }
         isWritingLocalPasteboard = true
         pruneLocked(now: now)
-        remoteWrittenHashes[contentHash] = now.addingTimeInterval(remoteEchoTTL)
+        let expiry = now.addingTimeInterval(remoteEchoTTL)
+        for h in contentHashes where !h.isEmpty {
+            remoteWrittenHashes[h] = expiry
+        }
     }
 
     /// Marks end of remote-to-local NSPasteboard write with resulting `changeCount`.

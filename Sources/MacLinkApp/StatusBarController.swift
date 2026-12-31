@@ -69,6 +69,7 @@ final class StatusBarController {
     private var eventMonitor: Any?
     private var isDragHovering = false
     private var lastState: ConnectionState = .idle
+    private var hasPersistentAlert = false
 
     init(controller: AppController) {
         self.controller = controller
@@ -85,6 +86,11 @@ final class StatusBarController {
             self?.lastState = state
             self?.renderStatusIcon()
         }
+        controller.onAlertStateChanged = { [weak self] hasAlert in
+            self?.hasPersistentAlert = hasAlert
+            self?.renderStatusIcon()
+        }
+        hasPersistentAlert = (controller.persistentAlertMessage != nil)
         renderStatusIcon()
     }
 
@@ -145,15 +151,21 @@ final class StatusBarController {
         guard let button = statusItem.button else { return }
         let symbolName = isDragHovering ? "arrow.up.doc.fill" : "link.circle.fill"
         let dotColor: NSColor
-        switch lastState {
-        case .connected(_, _, _, let tier, _):
-            dotColor = (tier == .thunderbolt || tier == .wiredEthernet) ? .systemGreen : .systemBlue
-        case .connecting:
-            dotColor = .systemOrange
-        case .authFailed, .error:
+        if hasPersistentAlert {
             dotColor = .systemRed
-        case .idle, .listening:
-            dotColor = .secondaryLabelColor
+            button.toolTip = "MacLinkAll — 存在未读异常告警，请点击面板查看"
+        } else {
+            button.toolTip = "MacLinkAll — 点击打开面板，已连接时可直接拖入文件直传对端"
+            switch lastState {
+            case .connected(_, _, _, let tier, _):
+                dotColor = (tier == .thunderbolt || tier == .wiredEthernet) ? .systemGreen : .systemBlue
+            case .connecting:
+                dotColor = .systemOrange
+            case .authFailed, .error:
+                dotColor = .systemRed
+            case .idle, .listening:
+                dotColor = .secondaryLabelColor
+            }
         }
 
         let size = NSSize(width: 22, height: 18)

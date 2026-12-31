@@ -57,6 +57,10 @@ struct AppSettings: Codable, Equatable {
         self.bleKeepaliveEnabled = (try? c.decode(Bool.self, forKey: .bleKeepaliveEnabled)) ?? true
         self.bleIntervalSeconds = (try? c.decode(Double.self, forKey: .bleIntervalSeconds)) ?? 8.0
         self.trustedPeers = (try? c.decode([String: String].self, forKey: .trustedPeers)) ?? [:]
+        // S1-12: keep link.trustedPeerIDs synchronized with persisted trustedPeers map
+        if !self.trustedPeers.isEmpty && self.link.trustedPeerIDs.isEmpty {
+            self.link.trustedPeerIDs = Set(self.trustedPeers.keys)
+        }
     }
 
     static func defaultSettings() -> AppSettings {
@@ -122,15 +126,19 @@ struct AppSettings: Codable, Equatable {
     @discardableResult
     func save(persistPairingCodeToKeychain: Bool = true) -> OSStatus {
         var keychainStatus: OSStatus = errSecSuccess
-        if persistPairingCodeToKeychain && !link.pairingCode.isEmpty {
+        if persistPairingCodeToKeychain && !link.pairingCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             keychainStatus = KeychainHelper.savePairingCode(link.pairingCode)
         }
         var copy = self
         // S1-16 fix: unconditionally scrub pairingCode before writing UserDefaults JSON!
         copy.link.pairingCode = ""
+        copy.link.trustedPeerIDs = Set(copy.trustedPeers.keys)
         copy.schemaVersion = Self.currentSchemaVersion
         if let data = try? JSONEncoder().encode(copy) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)
+        } else {
+            // Never leave stale UserDefaults payload behind if encoding unexpectedly fails
+            UserDefaults.standard.removeObject(forKey: Self.storageKey)
         }
         return keychainStatus
     }

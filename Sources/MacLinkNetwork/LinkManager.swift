@@ -3,6 +3,7 @@
 // Licensed under GNU GPL v3.0 (see LICENSE)
 
 import CryptoKit
+import Darwin
 import Foundation
 import MacLinkProtocol
 import Network
@@ -15,19 +16,48 @@ public struct LinkConfig: Codable, Equatable, Sendable {
     /// Optional direct static peer IP/host (bypasses Bonjour if desired)
     public var manualPeerHost: String
     public var manualPeerPort: UInt16
+    /// S1-12: Trusted peer allowlist (used when `requireTrustedPeersOnly == true`)
+    public var trustedPeerIDs: Set<String>
+    /// S1-12: Explicitly revoked/forgotten peer IDs blocked during handshake & promotion
+    public var revokedPeerIDs: Set<String>
+    /// S1-12: Optional strict allowlist enforcement mode
+    public var requireTrustedPeersOnly: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case listenPort, pairingCode, pinnedInterfaceName, manualPeerHost, manualPeerPort
+        case trustedPeerIDs, revokedPeerIDs, requireTrustedPeersOnly
+    }
 
     public init(
         listenPort: UInt16 = MacLinkConstants.defaultPort,
         pairingCode: String = "",
         pinnedInterfaceName: String? = nil,
         manualPeerHost: String = "",
-        manualPeerPort: UInt16 = MacLinkConstants.defaultPort
+        manualPeerPort: UInt16 = MacLinkConstants.defaultPort,
+        trustedPeerIDs: Set<String> = [],
+        revokedPeerIDs: Set<String> = [],
+        requireTrustedPeersOnly: Bool = false
     ) {
         self.listenPort = listenPort
         self.pairingCode = pairingCode
         self.pinnedInterfaceName = pinnedInterfaceName
         self.manualPeerHost = manualPeerHost
         self.manualPeerPort = manualPeerPort
+        self.trustedPeerIDs = trustedPeerIDs
+        self.revokedPeerIDs = revokedPeerIDs
+        self.requireTrustedPeersOnly = requireTrustedPeersOnly
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.listenPort = (try? c.decode(UInt16.self, forKey: .listenPort)) ?? MacLinkConstants.defaultPort
+        self.pairingCode = (try? c.decode(String.self, forKey: .pairingCode)) ?? ""
+        self.pinnedInterfaceName = try? c.decodeIfPresent(String.self, forKey: .pinnedInterfaceName)
+        self.manualPeerHost = (try? c.decode(String.self, forKey: .manualPeerHost)) ?? ""
+        self.manualPeerPort = (try? c.decode(UInt16.self, forKey: .manualPeerPort)) ?? MacLinkConstants.defaultPort
+        self.trustedPeerIDs = (try? c.decode(Set<String>.self, forKey: .trustedPeerIDs)) ?? []
+        self.revokedPeerIDs = (try? c.decode(Set<String>.self, forKey: .revokedPeerIDs)) ?? []
+        self.requireTrustedPeersOnly = (try? c.decode(Bool.self, forKey: .requireTrustedPeersOnly)) ?? false
     }
 }
 
@@ -55,11 +85,27 @@ public struct ReceivedClipboardTransfer: Sendable {
     public let offer: ClipOfferPayload
     public let hlc: HLCStamp
     public let payload: TransferSource
+    public let authenticatedPeerID: String
+
+    public init(offer: ClipOfferPayload, hlc: HLCStamp, payload: TransferSource, authenticatedPeerID: String) {
+        self.offer = offer
+        self.hlc = hlc
+        self.payload = payload
+        self.authenticatedPeerID = authenticatedPeerID
+    }
 }
 
 public struct ReceivedFileDrop: Sendable {
     public let offer: FileDropOfferPayload
     public let archiveURL: URL
+    /// S0-09: Verified remote peerID from the authenticated X25519/AES-GCM handshake session
+    public let authenticatedPeerID: String
+
+    public init(offer: FileDropOfferPayload, archiveURL: URL, authenticatedPeerID: String) {
+        self.offer = offer
+        self.archiveURL = archiveURL
+        self.authenticatedPeerID = authenticatedPeerID
+    }
 }
 
 public protocol LinkManagerDelegate: AnyObject, Sendable {
@@ -73,6 +119,13 @@ public protocol LinkManagerDelegate: AnyObject, Sendable {
 
 public extension LinkManagerDelegate {
     func linkManager(_ manager: LinkManager, didUpdateDiscoveredPeers peers: [DiscoveredPeerInfo]) {}
+}
+
+// MARK: - Overflow-Safe Arithmetic Helper
+
+private func saturatingAdd(_ a: UInt64, _ b: UInt64) -> UInt64 {
+    let (sum, overflow) = a.addingReportingOverflow(b)
+    return overflow ? UInt64.max : sum
 }
 
 // MARK: - Streaming Transfer State Machines
@@ -90,7 +143,7 @@ private final class OutboundStreamingTransfer: @unchecked Sendable {
     let isLargeStream: Bool
     let isClipboard: Bool
     let isConcealed: Bool
-    /// S1-08 fix: HLC stamped at enqueue time so an older queued file NEVER gets a newer HLC than interleaved text!
+    /// S1-08: HLC stamped at enqueue time so an older queued file NEVER gets a newer HLC than interleaved text
     let offerHLC: HLCStamp
 
     var offerSent = false
@@ -191,6 +244,16 @@ private final class IncomingStreamingTransfer: @unchecked Sendable {
     var fileHandle: FileHandle?
     var lastActivityAt = Date()
 
+    var isClipboard: Bool {
+        if case .clipboard = kind { return true }
+        return false
+    }
+
+    var isConcealed: Bool {
+        if case .clipboard(let offer, _) = kind { return offer.isConcealed }
+        return false
+    }
+
     init(
         transferID: UUID,
         kind: Kind,
@@ -200,9 +263,22 @@ private final class IncomingStreamingTransfer: @unchecked Sendable {
         useDiskBacking: Bool,
         tempDirectory: URL
     ) throws {
-        // S1-03 fix: strictly validate declared chunkCount against expectedBytes!
+        // S1-03: strictly validate declared chunkCount against expectedBytes (overflow-safe)
         let chunkSize = UInt64(MacLinkConstants.defaultChunkSize)
-        let exactChunks: UInt32 = expectedBytes == 0 ? 1 : UInt32((expectedBytes + chunkSize - 1) / chunkSize)
+        let exactChunks: UInt32
+        if expectedBytes == 0 {
+            exactChunks = 1
+        } else {
+            let (numerator, overflow) = expectedBytes.addingReportingOverflow(chunkSize - 1)
+            guard !overflow else {
+                throw MacLinkError.archiveTooLarge(expectedBytes)
+            }
+            let quotient = numerator / chunkSize
+            guard quotient <= UInt64(UInt32.max) else {
+                throw MacLinkError.archiveTooLarge(expectedBytes)
+            }
+            exactChunks = UInt32(quotient)
+        }
         guard expectedChunks == exactChunks else {
             throw MacLinkError.invalidPayload("Mismatched chunk count \(expectedChunks) (expected \(exactChunks))")
         }
@@ -217,28 +293,41 @@ private final class IncomingStreamingTransfer: @unchecked Sendable {
         if useDiskBacking {
             let fm = FileManager.default
             try fm.createDirectory(at: tempDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let partURL = tempDirectory.appendingPathComponent("rx-\(transferID.uuidString).part")
-            if fm.fileExists(atPath: partURL.path) {
-                try? fm.removeItem(at: partURL)
-            }
-            guard fm.createFile(atPath: partURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-                throw MacLinkError.ioFailure("Failed to create incoming staging file")
+            // S1-18: unique random suffix + O_CREAT|O_EXCL prevents any .part overwrite collision
+            let uniq = String(UUID().uuidString.prefix(8)).lowercased()
+            let partURL = tempDirectory.appendingPathComponent("rx-\(transferID.uuidString)-\(uniq).part")
+            let fd = Darwin.open(partURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else {
+                throw MacLinkError.ioFailure("Failed to exclusively create incoming staging file (errno \(errno))")
             }
             self.tempFileURL = partURL
-            self.fileHandle = try FileHandle(forWritingTo: partURL)
+            self.fileHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         } else {
-            self.inMemoryData = Data(capacity: Int(min(expectedBytes, 8 * 1024 * 1024)))
+            self.inMemoryData = Data(capacity: Int(min(expectedBytes, 4 * 1024 * 1024)))
         }
     }
 
     func appendChunk(index: UInt32, data: Data) throws {
-        guard index == nextChunkIndex else {
-            throw MacLinkError.invalidPayload("Out-of-order chunk \(index), expected \(nextChunkIndex)")
+        // S1-03: enforce strict index bounds AND exact per-chunk length (blocks post-final empty-chunk keepalive abuse!)
+        guard index < expectedChunks, index == nextChunkIndex else {
+            throw MacLinkError.invalidPayload("Out-of-order or out-of-range chunk \(index), expected \(nextChunkIndex)/\(expectedChunks)")
         }
-        // S1-03 fix: enforce per-chunk size cap
-        guard data.count <= MacLinkConstants.defaultChunkSize else {
-            throw MacLinkError.frameTooLarge(data.count)
+        let expectedSliceSize: Int
+        if expectedBytes == 0 {
+            expectedSliceSize = 0
+        } else if index + 1 < expectedChunks {
+            expectedSliceSize = MacLinkConstants.defaultChunkSize
+        } else {
+            let remaining = expectedBytes - receivedBytes
+            guard remaining > 0, remaining <= UInt64(MacLinkConstants.defaultChunkSize) else {
+                throw MacLinkError.invalidPayload("Invalid final chunk remaining byte count \(remaining)")
+            }
+            expectedSliceSize = Int(remaining)
         }
+        guard data.count == expectedSliceSize else {
+            throw MacLinkError.invalidPayload("Unexpected chunk \(index) length \(data.count) (expected \(expectedSliceSize))")
+        }
+
         let (nextReceived, overflow) = receivedBytes.addingReportingOverflow(UInt64(data.count))
         guard !overflow, nextReceived <= expectedBytes else {
             throw MacLinkError.archiveTooLarge(overflow ? UInt64.max : nextReceived)
@@ -275,7 +364,7 @@ private final class IncomingStreamingTransfer: @unchecked Sendable {
         }
 
         if useDiskBacking, let partURL = tempFileURL {
-            // S1-18 fix: unique per-arrival filename so duplicate transferID can NEVER delete a background-unpacking archive!
+            // S1-18: unique per-arrival filename so duplicate transferID never deletes a background-unpacking archive
             let fm = FileManager.default
             try fm.createDirectory(at: readyDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let uniq = String(UUID().uuidString.prefix(8)).lowercased()
@@ -303,27 +392,33 @@ private final class ActivePeerConnection: @unchecked Sendable {
     let generation: UInt64
     let targetKey: String
     let isUpgradeProbe: Bool
+    let upgradeExpectedPeerID: String?
+    let requestedInterfaceName: String?
     let connection: NWConnection
     let role: SessionRole
     let frameBuffer = StreamFrameBuffer()
 
+    var isClosed: Bool = false
     var session: EncryptedSession?
     var clientPrivateKey: Curve25519.KeyAgreement.PrivateKey?
     var clientNonce: Data?
     var interfaceName: String = "auto"
     var linkTier: LinkTier = .other
     var rttMs: Double?
-    /// S1-15 fix: ONLY updated on real inbound traffic from peer, never by outbound sends!
+    /// S1-15: ONLY updated on real inbound traffic from peer, never by outbound sends
     var lastInboundActivity = Date()
     var pendingPings: [UInt64: UInt64] = [:]
     var handshakeCompleted: Bool = false
+    var awaitingUpgradeConfirmFromServer: Bool = false
     var handshakeDeadlineTimer: DispatchSourceTimer?
 
-    // High-priority control frames preempt all transfers
+    // High-priority control frames preempt all transfers (bounded by count & byte budget)
     var controlSendQueue: [(type: FrameType, payload: Data)] = []
+    var controlSendQueueBytes: Int = 0
     var controlSendInFlight = false
+    var controlSendStartedAt: Date?
 
-    // S1-01 fix: Separate active slots so short clipboard text/images INTERLEAVE immediately between 512 KiB chunks of a 2 GiB file!
+    // S1-01: Separate active slots so short clipboard text/images INTERLEAVE immediately between 512 KiB chunks of a 2 GiB file
     var smallOutboundQueue: [OutboundStreamingTransfer] = []
     var activeSmallOutbound: OutboundStreamingTransfer?
     var largeOutboundQueue: [OutboundStreamingTransfer] = []
@@ -338,38 +433,96 @@ private final class ActivePeerConnection: @unchecked Sendable {
             || !incomingTransfers.isEmpty
     }
 
-    init(connection: NWConnection, role: SessionRole, generation: UInt64, targetKey: String, isUpgradeProbe: Bool = false) {
+    init(
+        connection: NWConnection,
+        role: SessionRole,
+        generation: UInt64,
+        targetKey: String,
+        isUpgradeProbe: Bool = false,
+        upgradeExpectedPeerID: String? = nil,
+        requestedInterfaceName: String? = nil
+    ) {
         self.connection = connection
         self.role = role
         self.generation = generation
         self.targetKey = targetKey
         self.isUpgradeProbe = isUpgradeProbe
+        self.upgradeExpectedPeerID = upgradeExpectedPeerID
+        self.requestedInterfaceName = requestedInterfaceName
+    }
+
+    func totalOutboundBytes() -> UInt64 {
+        var total: UInt64 = 0
+        if let s = activeSmallOutbound { total = saturatingAdd(total, s.source.byteCount) }
+        if let l = activeLargeOutbound { total = saturatingAdd(total, l.source.byteCount) }
+        for item in smallOutboundQueue { total = saturatingAdd(total, item.source.byteCount) }
+        for item in largeOutboundQueue { total = saturatingAdd(total, item.source.byteCount) }
+        return total
+    }
+
+    func totalInboundMemoryBytes() -> UInt64 {
+        var total: UInt64 = 0
+        for (_, rx) in incomingTransfers where !rx.useDiskBacking {
+            total = saturatingAdd(total, rx.expectedBytes)
+        }
+        return total
+    }
+
+    func totalInboundDiskBytes() -> UInt64 {
+        var total: UInt64 = 0
+        for (_, rx) in incomingTransfers where rx.useDiskBacking {
+            total = saturatingAdd(total, rx.expectedBytes)
+        }
+        return total
     }
 
     func cleanupAllTransfers() {
+        isClosed = true
         handshakeDeadlineTimer?.cancel()
         handshakeDeadlineTimer = nil
-        activeSmallOutbound?.cleanup()
+        controlSendQueue.removeAll()
+        controlSendQueueBytes = 0
+        controlSendInFlight = false
+        controlSendStartedAt = nil
+        activeSmallOutbound?.cleanup(completedNormally: false)
         activeSmallOutbound = nil
-        activeLargeOutbound?.cleanup()
+        activeLargeOutbound?.cleanup(completedNormally: false)
         activeLargeOutbound = nil
-        for item in smallOutboundQueue { item.cleanup() }
+        for item in smallOutboundQueue { item.cleanup(completedNormally: false) }
         smallOutboundQueue.removeAll()
-        for item in largeOutboundQueue { item.cleanup() }
+        for item in largeOutboundQueue { item.cleanup(completedNormally: false) }
         largeOutboundQueue.removeAll()
         for (_, rx) in incomingTransfers { rx.abortAndCleanup() }
         incomingTransfers.removeAll()
     }
 }
 
-// MARK: - LinkManager v0.1.2
+// MARK: - LinkManager v0.1.4
+
+private final class ColdStartOnceGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var hasRun = false
+
+    func claimOnce() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if hasRun { return false }
+        hasRun = true
+        return true
+    }
+}
 
 public final class LinkManager: @unchecked Sendable {
     public let localIdentity: PeerIdentity
     public let clock = HybridLogicalClock()
     public weak var delegate: LinkManagerDelegate?
 
+    private static let coldStartGate = ColdStartOnceGate()
+
     private let queue = DispatchQueue(label: "com.maclinkall.network", qos: .userInitiated)
+    private let activeSummaryLock = NSLock()
+    private var _cachedActiveSummary: (peerID: String, interfaceName: String, tier: LinkTier)?
+
     private var config: LinkConfig
     private var generation: UInt64 = 0
     private var listener: NWListener?
@@ -383,10 +536,18 @@ public final class LinkManager: @unchecked Sendable {
     private var pingTimer: DispatchSourceTimer?
     private var reconnectTimer: DispatchSourceTimer?
     private var pingSequence: UInt64 = 0
+    /// Desired service state (`start()` called and not yet `stop()`ed)
     private var isRunning: Bool = false
+    /// Whether networking components (listener/browser/timers) are actually permitted & active (requires valid pairingCode!)
+    private var networkActive: Bool = false
     private var isSleeping: Bool = false
-    /// S1-21 fix: per-target auth failure tracking so a stray peer never blocks reconnect to healthy peers!
+    /// S0-03: Mirrors ClipboardSettings.syncConcealedPasswords on the network queue for immediate receive-side rejection
+    private var concealedSyncEnabled: Bool = true
+    /// S1-21: Per-target outbound auth failure tracking
     private var authFailedTargetKeys: Set<String> = []
+    /// S2-C: Protects recent inbound auth failure banner from being immediately overwritten by `.listening`
+    private var lastInboundAuthFailureAt: Date = .distantPast
+    private var lastReadySweepAt: Date = Date()
     private var reconnectBackoffIndex: Int = 0
     private let backoffSteps: [TimeInterval] = [0.5, 1.0, 2.0, 4.0, 6.0]
 
@@ -400,16 +561,33 @@ public final class LinkManager: @unchecked Sendable {
             .appendingPathComponent("MacLinkAll/IncomingReady", isDirectory: true)
     }
 
-    public init(localIdentity: PeerIdentity, config: LinkConfig) {
-        self.localIdentity = localIdentity
-        self.config = config
+    private var hasValidPairingCode: Bool {
+        PairingCrypto.isValidPairingCode(config.pairingCode)
     }
 
+    public init(localIdentity: PeerIdentity, config: LinkConfig, concealedSyncEnabled: Bool = true) {
+        self.localIdentity = localIdentity
+        self.config = config
+        self.concealedSyncEnabled = concealedSyncEnabled
+    }
+
+    /// S2-B fix: lock-free / non-blocking snapshot of active connection summary (never calls `queue.sync` on MainActor!)
     public var activeConnectionSummary: (peerID: String, interfaceName: String, tier: LinkTier)? {
-        queue.sync {
-            guard let peer = activePeer, peer.handshakeCompleted, let remote = peer.session?.remoteIdentity else { return nil }
-            return (remote.peerID, peer.interfaceName, peer.linkTier)
+        activeSummaryLock.lock()
+        defer { activeSummaryLock.unlock() }
+        return _cachedActiveSummary
+    }
+
+    private func syncActiveSummaryLocked() {
+        let next: (peerID: String, interfaceName: String, tier: LinkTier)?
+        if let peer = activePeer, peer.handshakeCompleted, let remote = peer.session?.remoteIdentity {
+            next = (remote.peerID, peer.interfaceName, peer.linkTier)
+        } else {
+            next = nil
         }
+        activeSummaryLock.lock()
+        _cachedActiveSummary = next
+        activeSummaryLock.unlock()
     }
 
     public func start() {
@@ -424,50 +602,102 @@ public final class LinkManager: @unchecked Sendable {
         }
     }
 
-    /// S0-03 fix: immediately cancels queued/in-flight clipboard transfers when user pauses sync!
-    public func cancelPendingClipboardTransfers() {
+    /// S0-03 fix: keeps network-layer concealed receive policy in sync and atomically cancels in-flight concealed transfers!
+    public func setConcealedSyncEnabled(_ enabled: Bool) {
         queue.async { [weak self] in
-            guard let self, let peer = self.activePeer else { return }
-            for item in peer.smallOutboundQueue where item.isClipboard { item.cleanup() }
-            peer.smallOutboundQueue.removeAll { $0.isClipboard }
-            for item in peer.largeOutboundQueue where item.isClipboard { item.cleanup() }
-            peer.largeOutboundQueue.removeAll { $0.isClipboard }
-
-            if let active = peer.activeSmallOutbound, active.isClipboard {
-                let id = active.transferID
-                peer.activeSmallOutbound = nil
-                active.cleanup()
-                self.sendCancelControlLocked(transferID: id, reason: "sync_paused", on: peer)
-            }
-            if let active = peer.activeLargeOutbound, active.isClipboard {
-                let id = active.transferID
-                peer.activeLargeOutbound = nil
-                active.cleanup()
-                self.sendCancelControlLocked(transferID: id, reason: "sync_paused", on: peer)
+            guard let self else { return }
+            self.concealedSyncEnabled = enabled
+            if !enabled {
+                self.cancelConcealedClipboardTransfersLocked()
             }
         }
     }
 
-    /// S0-03 fix: cancels only queued/in-flight concealed password transfers when user disables password sync!
+    /// S0-03 fix: two-phase atomic cancel of ALL queued/active outbound & inbound clipboard transfers (zero re-entrant send!)
+    public func cancelPendingClipboardTransfers() {
+        queue.async { [weak self] in
+            self?.cancelPendingClipboardTransfersLocked()
+        }
+    }
+
+    /// S0-03 fix: two-phase atomic cancel of concealed password transfers across BOTH send slots, queues, AND inbound transfers!
     public func cancelConcealedClipboardTransfers() {
         queue.async { [weak self] in
-            guard let self, let peer = self.activePeer else { return }
-            for item in peer.smallOutboundQueue where item.isConcealed { item.cleanup() }
-            peer.smallOutboundQueue.removeAll { $0.isConcealed }
-            for item in peer.largeOutboundQueue where item.isConcealed { item.cleanup() }
-            peer.largeOutboundQueue.removeAll { $0.isConcealed }
-            if let active = peer.activeSmallOutbound, active.isConcealed {
-                let id = active.transferID
-                peer.activeSmallOutbound = nil
-                active.cleanup()
-                self.sendCancelControlLocked(transferID: id, reason: "concealed_disabled", on: peer)
-            }
-            if let active = peer.activeLargeOutbound, active.isConcealed {
-                let id = active.transferID
-                peer.activeLargeOutbound = nil
-                active.cleanup()
-                self.sendCancelControlLocked(transferID: id, reason: "concealed_disabled", on: peer)
-            }
+            guard let self else { return }
+            self.concealedSyncEnabled = false
+            self.cancelConcealedClipboardTransfersLocked()
+        }
+    }
+
+    private func cancelPendingClipboardTransfersLocked() {
+        guard let peer = activePeer else { return }
+        var cancelIDs: [UUID] = []
+
+        // Phase 1: detach & cleanup ALL matching outbound + inbound state BEFORE enqueueing any cancel control or pumping!
+        for item in peer.smallOutboundQueue where item.isClipboard { item.cleanup(completedNormally: false) }
+        peer.smallOutboundQueue.removeAll { $0.isClipboard }
+        for item in peer.largeOutboundQueue where item.isClipboard { item.cleanup(completedNormally: false) }
+        peer.largeOutboundQueue.removeAll { $0.isClipboard }
+
+        if let active = peer.activeSmallOutbound, active.isClipboard {
+            cancelIDs.append(active.transferID)
+            peer.activeSmallOutbound = nil
+            active.cleanup(completedNormally: false)
+        }
+        if let active = peer.activeLargeOutbound, active.isClipboard {
+            cancelIDs.append(active.transferID)
+            peer.activeLargeOutbound = nil
+            active.cleanup(completedNormally: false)
+        }
+
+        let inboundIDs = peer.incomingTransfers.compactMap { $0.value.isClipboard ? $0.key : nil }
+        for id in inboundIDs {
+            peer.incomingTransfers.removeValue(forKey: id)?.abortAndCleanup()
+            cancelIDs.append(id)
+        }
+
+        // Phase 2: enqueue all cancel control frames without pumping, then trigger ONE pump pass!
+        for id in cancelIDs {
+            enqueueCancelControlWithoutPumpLocked(transferID: id, reason: "sync_paused", on: peer)
+        }
+        if !cancelIDs.isEmpty {
+            pumpOutboundLocked(on: peer)
+        }
+    }
+
+    private func cancelConcealedClipboardTransfersLocked() {
+        guard let peer = activePeer else { return }
+        var cancelIDs: [UUID] = []
+
+        // Phase 1: detach & cleanup ALL concealed outbound + inbound slots BEFORE any control enqueue or pump!
+        for item in peer.smallOutboundQueue where item.isConcealed { item.cleanup(completedNormally: false) }
+        peer.smallOutboundQueue.removeAll { $0.isConcealed }
+        for item in peer.largeOutboundQueue where item.isConcealed { item.cleanup(completedNormally: false) }
+        peer.largeOutboundQueue.removeAll { $0.isConcealed }
+
+        if let active = peer.activeSmallOutbound, active.isConcealed {
+            cancelIDs.append(active.transferID)
+            peer.activeSmallOutbound = nil
+            active.cleanup(completedNormally: false)
+        }
+        if let active = peer.activeLargeOutbound, active.isConcealed {
+            cancelIDs.append(active.transferID)
+            peer.activeLargeOutbound = nil
+            active.cleanup(completedNormally: false)
+        }
+
+        let inboundConcealedIDs = peer.incomingTransfers.compactMap { $0.value.isConcealed ? $0.key : nil }
+        for id in inboundConcealedIDs {
+            peer.incomingTransfers.removeValue(forKey: id)?.abortAndCleanup()
+            cancelIDs.append(id)
+        }
+
+        // Phase 2: batch-enqueue cancel control frames, then pump once
+        for id in cancelIDs {
+            enqueueCancelControlWithoutPumpLocked(transferID: id, reason: "concealed_disabled", on: peer)
+        }
+        if !cancelIDs.isEmpty {
+            pumpOutboundLocked(on: peer)
         }
     }
 
@@ -476,18 +706,7 @@ public final class LinkManager: @unchecked Sendable {
             guard let self, self.isRunning else { return }
             self.isSleeping = true
             self.generation &+= 1
-            self.pingTimer?.cancel()
-            self.pingTimer = nil
-            self.reconnectTimer?.cancel()
-            self.reconnectTimer = nil
-            self.pathMonitor?.cancel()
-            self.pathMonitor = nil
-            self.cancelAllPendingLocked()
-            self.teardownActivePeerLocked()
-            self.listener?.cancel()
-            self.listener = nil
-            self.browser?.cancel()
-            self.browser = nil
+            self.teardownNetworkComponentsLocked()
             self.notifyState(.idle)
         }
     }
@@ -499,15 +718,12 @@ public final class LinkManager: @unchecked Sendable {
             guard self.isRunning else { return }
             self.generation &+= 1
             self.authFailedTargetKeys.removeAll()
+            self.lastInboundAuthFailureAt = .distantPast
             self.reconnectBackoffIndex = 0
-            self.teardownActivePeerLocked()
-            self.cancelAllPendingLocked()
-            // S1-07 fix: re-create NWPathMonitor with the new generation so wake path events work!
-            self.startPathMonitorLocked()
-            self.startListenerLocked()
-            self.startBrowserLocked()
-            self.startTimersLocked()
-            self.scheduleReconnectAttemptLocked(delay: 0.5)
+            self.teardownNetworkComponentsLocked()
+            // S0-A fix: NEVER start listening/browsing/connecting on wake when pairingCode is empty!
+            guard self.ensurePairingCodeValidLocked() else { return }
+            self.activateNetworkComponentsLocked(initialConnectDelay: 0.5)
         }
     }
 
@@ -517,8 +733,13 @@ public final class LinkManager: @unchecked Sendable {
             let needsRestart = self.config != newConfig
             self.config = newConfig
             if needsRestart && self.isRunning && !self.isSleeping {
-                self.stopLocked()
-                self.startLocked(isColdStart: false)
+                self.generation &+= 1
+                self.authFailedTargetKeys.removeAll()
+                self.lastInboundAuthFailureAt = .distantPast
+                self.reconnectBackoffIndex = 0
+                self.teardownNetworkComponentsLocked()
+                guard self.ensurePairingCodeValidLocked() else { return }
+                self.activateNetworkComponentsLocked(initialConnectDelay: 0.2)
             }
         }
     }
@@ -526,44 +747,59 @@ public final class LinkManager: @unchecked Sendable {
     public func reconnectNow() {
         queue.async { [weak self] in
             guard let self, self.isRunning, !self.isSleeping else { return }
+            // S0-A fix: manual reconnect MUST also reject empty pairingCode!
+            guard self.ensurePairingCodeValidLocked() else { return }
             self.authFailedTargetKeys.removeAll()
+            self.lastInboundAuthFailureAt = .distantPast
             self.reconnectBackoffIndex = 0
+            if !self.networkActive {
+                self.activateNetworkComponentsLocked(initialConnectDelay: 0.1)
+                return
+            }
             self.cancelAllPendingLocked()
             self.teardownActivePeerLocked()
+            self.notifyState(.listening)
             self.attemptOutboundConnectLocked()
         }
     }
 
-    public func sendClipboard(offer: ClipOfferPayload, source: TransferSource, expectedPeerID: String? = nil) {
+    /// S0-09 fix: `expectedPeerID` is REQUIRED and non-empty so async/Finder clipboard payloads can NEVER mis-deliver!
+    public func sendClipboard(offer: ClipOfferPayload, source: TransferSource, expectedPeerID: String) {
         queue.async { [weak self] in
             guard let self,
+                  self.hasValidPairingCode,
+                  !expectedPeerID.isEmpty,
                   let peer = self.activePeer,
                   peer.handshakeCompleted,
-                  let remotePeerID = peer.session?.remoteIdentity.peerID else {
+                  let remotePeerID = peer.session?.remoteIdentity.peerID,
+                  expectedPeerID == remotePeerID else {
                 if case .file(let url, _, true) = source { try? FileManager.default.removeItem(at: url) }
                 return
             }
-            // S0-09 fix: never deliver clipboard file archive to a different Mac if peer switched mid-pack!
-            if let expectedPeerID, expectedPeerID != remotePeerID {
+            if offer.isConcealed && !self.concealedSyncEnabled {
                 if case .file(let url, _, true) = source { try? FileManager.default.removeItem(at: url) }
                 return
             }
-            // S1-03 fix: enforce total queued outbound byte budget (4 GiB)
-            let queuedBytes = (peer.smallOutboundQueue + peer.largeOutboundQueue).reduce(UInt64(0)) { $0 + $1.source.byteCount }
-            guard queuedBytes + source.byteCount <= 4 * 1024 * 1024 * 1024 else {
+            // S1-03 fix: overflow-safe total outbound budget INCLUDING active slots + queues!
+            let totalAfter = saturatingAdd(peer.totalOutboundBytes(), source.byteCount)
+            guard source.byteCount <= MacLinkConstants.maxArchiveWireBytes,
+                  totalAfter <= MacLinkConstants.maxOutboundTotalBytes else {
                 if case .file(let url, _, true) = source { try? FileManager.default.removeItem(at: url) }
                 return
             }
+            // S1-05: cancel any in-flight upgrade probe as soon as activePeer becomes busy!
+            self.cancelPendingUpgradeProbesLocked()
+
             let transfer = OutboundStreamingTransfer(kind: .clipboard(offer), source: source, offerHLC: self.clock.tick())
             if transfer.isLargeStream {
                 guard peer.largeOutboundQueue.count < MacLinkConstants.maxQueuedLargeTransfers else {
-                    transfer.cleanup()
+                    transfer.cleanup(completedNormally: false)
                     return
                 }
                 peer.largeOutboundQueue.append(transfer)
             } else {
                 while peer.smallOutboundQueue.count >= MacLinkConstants.maxQueuedSmallTransfers {
-                    peer.smallOutboundQueue.removeFirst().cleanup()
+                    peer.smallOutboundQueue.removeFirst().cleanup(completedNormally: false)
                 }
                 peer.smallOutboundQueue.append(transfer)
             }
@@ -571,41 +807,43 @@ public final class LinkManager: @unchecked Sendable {
         }
     }
 
-    public func sendClipboard(offer: ClipOfferPayload, data: Data) {
-        sendClipboard(offer: offer, source: .inline(data), expectedPeerID: nil)
+    public func sendClipboard(offer: ClipOfferPayload, data: Data, expectedPeerID: String) {
+        sendClipboard(offer: offer, source: .inline(data), expectedPeerID: expectedPeerID)
     }
 
-    /// S0-06 + S1-11 fix: verifies `expectedPeerID` matches active connection before queueing,
-    /// invokes `onAllChunksSent` once bytes finish, and invokes `onTransferTerminated(false)` on mid-transfer abort!
+    /// S0-06 + S0-09 + S1-11: requires explicit non-empty `expectedPeerID`, enforces total active+queued outbound budget,
+    /// invokes `onAllChunksSent` once bytes finish, and invokes `onTransferTerminated(false)` on mid-transfer abort or stall!
     public func sendFileDrop(
         offer: FileDropOfferPayload,
         source: TransferSource,
-        expectedPeerID: String? = nil,
+        expectedPeerID: String,
         onQueued: @escaping @Sendable (Bool) -> Void,
         onAllChunksSent: (@Sendable () -> Void)? = nil,
         onTransferTerminated: (@Sendable (Bool) -> Void)? = nil
     ) {
         queue.async { [weak self] in
             guard let self,
+                  self.hasValidPairingCode,
+                  !expectedPeerID.isEmpty,
                   let peer = self.activePeer,
                   peer.handshakeCompleted,
-                  let remotePeerID = peer.session?.remoteIdentity.peerID else {
+                  let remotePeerID = peer.session?.remoteIdentity.peerID,
+                  expectedPeerID == remotePeerID else {
                 if case .file(let url, _, true) = source { try? FileManager.default.removeItem(at: url) }
                 onQueued(false)
                 return
             }
-            if let expectedPeerID, expectedPeerID != remotePeerID {
+            let totalAfter = saturatingAdd(peer.totalOutboundBytes(), source.byteCount)
+            guard source.byteCount <= MacLinkConstants.maxArchiveWireBytes,
+                  peer.largeOutboundQueue.count < MacLinkConstants.maxQueuedLargeTransfers,
+                  totalAfter <= MacLinkConstants.maxOutboundTotalBytes else {
                 if case .file(let url, _, true) = source { try? FileManager.default.removeItem(at: url) }
                 onQueued(false)
                 return
             }
-            let queuedBytes = (peer.smallOutboundQueue + peer.largeOutboundQueue).reduce(UInt64(0)) { $0 + $1.source.byteCount }
-            guard peer.largeOutboundQueue.count < MacLinkConstants.maxQueuedLargeTransfers,
-                  queuedBytes + source.byteCount <= 4 * 1024 * 1024 * 1024 else {
-                if case .file(let url, _, true) = source { try? FileManager.default.removeItem(at: url) }
-                onQueued(false)
-                return
-            }
+            // S1-05: cancel any pending upgrade probe once activePeer starts transmitting a drop!
+            self.cancelPendingUpgradeProbesLocked()
+
             let transfer = OutboundStreamingTransfer(
                 kind: .fileDrop(offer),
                 source: source,
@@ -619,24 +857,29 @@ public final class LinkManager: @unchecked Sendable {
         }
     }
 
-    /// S0-09 fix: routes FileDropAck strictly to the original sender peerID so savedPath is NEVER leaked to a different Mac!
-    public func sendFileDropAck(_ ack: FileDropAckPayload, targetPeerID: String? = nil) {
+    /// S0-09 fix: `targetPeerID` is REQUIRED and non-empty so FileDropAck (and savedPath/errors) can NEVER leak to a different Mac!
+    public func sendFileDropAck(_ ack: FileDropAckPayload, targetPeerID: String) {
         queue.async { [weak self] in
             guard let self,
+                  !targetPeerID.isEmpty,
                   let peer = self.activePeer,
                   peer.handshakeCompleted,
-                  let payload = try? JSONEncoder().encode(ack) else { return }
-            if let targetPeerID, peer.session?.remoteIdentity.peerID != targetPeerID {
-                return
-            }
-            self.enqueueControlFrameLocked(type: .fileDropAck, payload: payload, on: peer)
+                  peer.session?.remoteIdentity.peerID == targetPeerID else { return }
+            self.sendFileDropAckLocked(ack, on: peer)
         }
+    }
+
+    private func sendFileDropAckLocked(_ ack: FileDropAckPayload, on peerConn: ActivePeerConnection) {
+        guard !peerConn.isClosed, peerConn.session != nil,
+              let payload = try? JSONEncoder().encode(ack) else { return }
+        enqueueControlFrameLocked(type: .fileDropAck, payload: payload, on: peerConn)
     }
 
     public func sendPeerStatus(_ status: PeerStatusPayload) {
         queue.async { [weak self] in
-            guard let self, let payload = try? JSONEncoder().encode(status) else { return }
-            self.enqueueControlFrameLocked(type: .peerStatus, payload: payload)
+            guard let self, let peer = self.activePeer, peer.handshakeCompleted,
+                  let payload = try? JSONEncoder().encode(status) else { return }
+            self.enqueueControlFrameLocked(type: .peerStatus, payload: payload, on: peer)
         }
     }
 
@@ -647,60 +890,87 @@ public final class LinkManager: @unchecked Sendable {
         isRunning = true
         isSleeping = false
         authFailedTargetKeys.removeAll()
+        lastInboundAuthFailureAt = .distantPast
         generation &+= 1
         reconnectBackoffIndex = 0
         if isColdStart {
-            cleanupOrphanedTempFiles()
+            cleanupOrphanedTempFiles(isColdStart: true)
         }
 
-        guard !config.pairingCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            notifyState(.error("请先设置双方一致的配对码"))
-            return
-        }
+        // S0-A fix: strictly block ALL network activation if pairingCode is empty/whitespace!
+        guard ensurePairingCodeValidLocked() else { return }
+        activateNetworkComponentsLocked(initialConnectDelay: 0.4)
+    }
 
+    private func ensurePairingCodeValidLocked() -> Bool {
+        guard hasValidPairingCode else {
+            teardownNetworkComponentsLocked()
+            notifyState(.error("缺少有效配对码（或钥匙串未解锁），网络同步已锁定"))
+            return false
+        }
+        return true
+    }
+
+    private func activateNetworkComponentsLocked(initialConnectDelay: TimeInterval) {
+        guard isRunning, !isSleeping, hasValidPairingCode else { return }
+        networkActive = true
         startPathMonitorLocked()
         startListenerLocked()
         startBrowserLocked()
         startTimersLocked()
-        scheduleReconnectAttemptLocked(delay: 0.4)
+        scheduleReconnectAttemptLocked(delay: initialConnectDelay)
     }
 
-    private func stopLocked() {
-        isRunning = false
-        isSleeping = false
-        generation &+= 1
-
+    private func teardownNetworkComponentsLocked() {
+        networkActive = false
         pingTimer?.cancel()
         pingTimer = nil
         reconnectTimer?.cancel()
         reconnectTimer = nil
-
         browser?.cancel()
         browser = nil
         listener?.cancel()
         listener = nil
         pathMonitor?.cancel()
         pathMonitor = nil
-
         cancelAllPendingLocked()
         teardownActivePeerLocked()
+    }
+
+    private func stopLocked() {
+        isRunning = false
+        isSleeping = false
+        generation &+= 1
+        teardownNetworkComponentsLocked()
         discoveredPeers.removeAll()
         delegate?.linkManager(self, didUpdateDiscoveredPeers: [])
         notifyState(.idle)
     }
 
+    private func isPeerAllowedLocked(peerID: String) -> Bool {
+        guard !peerID.isEmpty, peerID != localIdentity.peerID else { return false }
+        if config.revokedPeerIDs.contains(peerID) {
+            return false
+        }
+        if config.requireTrustedPeersOnly && !config.trustedPeerIDs.contains(peerID) {
+            return false
+        }
+        return true
+    }
+
     private func startPathMonitorLocked() {
+        guard hasValidPairingCode else { return }
         pathMonitor?.cancel()
         let currentGen = generation
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
-            guard let self, self.isRunning, !self.isSleeping, self.generation == currentGen else { return }
+            guard let self, self.isRunning, self.networkActive, !self.isSleeping, self.generation == currentGen else { return }
             var map: [String: NWInterface] = [:]
             for iface in path.availableInterfaces {
                 map[iface.name] = iface
             }
             let prevHasPinned = self.config.pinnedInterfaceName.flatMap { name in
-                NetworkInterfaceInspector.activeInterfaces().first { $0.name == name }
+                NetworkInterfaceInspector.activeInterfaces(includeIPv6: true).first { $0.name == name }
             } != nil
             self.availableNWInterfaces = map
             if self.listener == nil && prevHasPinned {
@@ -715,7 +985,7 @@ public final class LinkManager: @unchecked Sendable {
     }
 
     /// Strictly pins an interface using `getifaddrs()` + `requiredLocalEndpoint` (works for non-gateway Thunderbolt `bridge0`!).
-    /// Returns `nil` when user explicitly pinned an interface that is currently down (fixes S1-05 without breaking `bridge0`).
+    /// Returns `nil` when user explicitly pinned an interface that is currently down.
     private func makeParametersLocked(requiredInterfaceName: String?, localBindPort: UInt16? = nil) -> NWParameters? {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
@@ -729,7 +999,7 @@ public final class LinkManager: @unchecked Sendable {
         params.includePeerToPeer = false
 
         if let name = requiredInterfaceName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-            let liveIfaces = NetworkInterfaceInspector.activeInterfaces(includeIPv6: true)
+            let liveIfaces = NetworkInterfaceInspector.activeInterfaces(includeIPv6: true, includeLinkLocalIPv6: false)
             guard let matched = liveIfaces.first(where: { $0.name == name && !$0.isIPv6 })
                     ?? liveIfaces.first(where: { $0.name == name }) else {
                 return nil
@@ -744,6 +1014,7 @@ public final class LinkManager: @unchecked Sendable {
     }
 
     private func startListenerLocked() {
+        guard hasValidPairingCode else { return }
         listener?.cancel()
         listener = nil
         let currentGen = generation
@@ -763,8 +1034,6 @@ public final class LinkManager: @unchecked Sendable {
         }
 
         do {
-            // Note: when requiredLocalEndpoint already carries the port, NWListener(using: params) binds directly to it;
-            // otherwise bind on all interfaces with explicit `on: port`.
             let newListener = (explicitPin != nil)
                 ? try NWListener(using: params)
                 : try NWListener(using: params, on: port)
@@ -782,16 +1051,16 @@ public final class LinkManager: @unchecked Sendable {
             )
 
             newListener.stateUpdateHandler = { [weak self] state in
-                guard let self, self.isRunning, !self.isSleeping, self.generation == currentGen else { return }
+                guard let self, self.isRunning, self.networkActive, !self.isSleeping, self.generation == currentGen else { return }
                 switch state {
                 case .ready:
-                    if self.activePeer == nil && self.authFailedTargetKeys.isEmpty {
+                    if self.activePeer == nil && !self.shouldPreserveAuthFailedBannerLocked() {
                         self.notifyState(.listening)
                     }
                 case .failed(let err):
                     self.notifyState(.error("监听断开，正在自动恢复: \(err.localizedDescription)"))
                     self.queue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                        guard let self, self.isRunning, !self.isSleeping, self.generation == currentGen else { return }
+                        guard let self, self.isRunning, self.networkActive, !self.isSleeping, self.generation == currentGen else { return }
                         self.startListenerLocked()
                     }
                 default:
@@ -800,7 +1069,7 @@ public final class LinkManager: @unchecked Sendable {
             }
 
             newListener.newConnectionHandler = { [weak self] nwConn in
-                guard let self, self.isRunning, !self.isSleeping, self.generation == currentGen else {
+                guard let self, self.isRunning, self.networkActive, !self.isSleeping, self.hasValidPairingCode, self.generation == currentGen else {
                     nwConn.cancel()
                     return
                 }
@@ -810,16 +1079,16 @@ public final class LinkManager: @unchecked Sendable {
             newListener.start(queue: queue)
             self.listener = newListener
         } catch {
-            // S1-06 fix: retry listener creation on transient bind failure
             notifyState(.error("监听创建失败，3 秒后重试: \(error.localizedDescription)"))
             queue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                guard let self, self.isRunning, !self.isSleeping, self.generation == currentGen else { return }
+                guard let self, self.isRunning, self.networkActive, !self.isSleeping, self.generation == currentGen else { return }
                 self.startListenerLocked()
             }
         }
     }
 
     private func startBrowserLocked() {
+        guard hasValidPairingCode else { return }
         browser?.cancel()
         browser = nil
         let currentGen = generation
@@ -832,16 +1101,16 @@ public final class LinkManager: @unchecked Sendable {
         )
         let newBrowser = NWBrowser(for: descriptor, using: params)
         newBrowser.stateUpdateHandler = { [weak self] state in
-            guard let self, self.isRunning, !self.isSleeping, self.generation == currentGen else { return }
+            guard let self, self.isRunning, self.networkActive, !self.isSleeping, self.generation == currentGen else { return }
             if case .failed = state {
                 self.queue.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-                    guard let self, self.isRunning, !self.isSleeping, self.generation == currentGen else { return }
+                    guard let self, self.isRunning, self.networkActive, !self.isSleeping, self.generation == currentGen else { return }
                     self.startBrowserLocked()
                 }
             }
         }
         newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
-            guard let self, self.isRunning, !self.isSleeping, self.generation == currentGen else { return }
+            guard let self, self.isRunning, self.networkActive, !self.isSleeping, self.generation == currentGen else { return }
             var found: [String: (name: String, endpoint: NWEndpoint)] = [:]
             for result in results {
                 var peerID: String?
@@ -868,12 +1137,13 @@ public final class LinkManager: @unchecked Sendable {
     }
 
     private func startTimersLocked() {
+        guard hasValidPairingCode else { return }
         pingTimer?.cancel()
         let currentGen = generation
         let ping = DispatchSource.makeTimerSource(queue: queue)
         ping.schedule(deadline: .now() + 4.0, repeating: 5.0)
         ping.setEventHandler { [weak self] in
-            guard let self, self.generation == currentGen else { return }
+            guard let self, self.networkActive, self.generation == currentGen else { return }
             self.sendPingAndSweepStaleTransfersLocked()
         }
         ping.resume()
@@ -883,7 +1153,7 @@ public final class LinkManager: @unchecked Sendable {
         let reconnect = DispatchSource.makeTimerSource(queue: queue)
         reconnect.schedule(deadline: .now() + 3.0, repeating: 4.0)
         reconnect.setEventHandler { [weak self] in
-            guard let self, self.isRunning, !self.isSleeping, self.generation == currentGen else { return }
+            guard let self, self.isRunning, self.networkActive, !self.isSleeping, self.generation == currentGen else { return }
             if self.activePeer == nil && self.pendingByID.isEmpty {
                 self.attemptOutboundConnectLocked()
             }
@@ -895,7 +1165,7 @@ public final class LinkManager: @unchecked Sendable {
     private func scheduleReconnectAttemptLocked(delay: TimeInterval) {
         let currentGen = generation
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, self.isRunning, !self.isSleeping, self.generation == currentGen else { return }
+            guard let self, self.isRunning, self.networkActive, !self.isSleeping, self.generation == currentGen else { return }
             if self.activePeer == nil {
                 self.attemptOutboundConnectLocked()
             }
@@ -903,39 +1173,59 @@ public final class LinkManager: @unchecked Sendable {
     }
 
     private func evaluateMakeBeforeBreakUpgradeLocked() {
+        guard hasValidPairingCode else { return }
         let pinned = config.pinnedInterfaceName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard pinned.isEmpty else { return }
-        guard let active = activePeer, active.handshakeCompleted, active.linkTier > .thunderbolt else { return }
+        guard let active = activePeer, active.handshakeCompleted, active.linkTier > .thunderbolt,
+              let activePeerID = active.session?.remoteIdentity.peerID else { return }
         guard !active.hasActiveTransfers else { return }
+        // Avoid spawning duplicate upgrade probes
+        guard !pendingByID.values.contains(where: { $0.isUpgradeProbe }) else { return }
 
-        let interfaces = NetworkInterfaceInspector.activeInterfaces()
+        let interfaces = NetworkInterfaceInspector.activeInterfaces(includeIPv6: true)
         guard let best = interfaces.first, best.tier < active.linkTier else { return }
 
         let manualHost = config.manualPeerHost.trimmingCharacters(in: .whitespacesAndNewlines)
         if !manualHost.isEmpty, let port = NWEndpoint.Port(rawValue: config.manualPeerPort) {
             let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(manualHost), port: port)
-            dialOutboundLocked(
+            _ = dialOutboundLocked(
                 endpoint: endpoint,
                 label: "\(manualHost):\(config.manualPeerPort)",
-                targetKey: "upgrade-manual:\(manualHost):\(config.manualPeerPort)",
+                targetKey: "upgrade-manual:\(manualHost):\(config.manualPeerPort):\(best.name)",
                 requiredInterfaceName: best.name,
-                isUpgradeProbe: true
+                isUpgradeProbe: true,
+                upgradeExpectedPeerID: activePeerID
             )
-        } else if let firstPeer = discoveredPeers.first {
-            dialOutboundLocked(
-                endpoint: firstPeer.value.endpoint,
-                label: firstPeer.value.name,
-                targetKey: "upgrade-bonjour:\(firstPeer.key):\(best.name)",
+        } else if let matchingPeer = discoveredPeers[activePeerID] {
+            // S1-05 fix: strictly target ONLY the currently connected peerID, never an arbitrary `discoveredPeers.first`!
+            _ = dialOutboundLocked(
+                endpoint: matchingPeer.endpoint,
+                label: matchingPeer.name,
+                targetKey: "upgrade-bonjour:\(activePeerID):\(best.name)",
                 requiredInterfaceName: best.name,
-                isUpgradeProbe: true
+                isUpgradeProbe: true,
+                upgradeExpectedPeerID: activePeerID
             )
+        }
+    }
+
+    private func cancelPendingUpgradeProbesLocked() {
+        // Only abort probes that haven't already committed handshakeConfirm to the server (avoids server/client split-brain)
+        let probes = pendingByID.values.filter { $0.isUpgradeProbe && !$0.awaitingUpgradeConfirmFromServer }
+        for probe in probes {
+            pendingByID.removeValue(forKey: probe.id)
+            pendingTargetKeys.remove(probe.targetKey)
+            probe.cleanupAllTransfers()
+            probe.connection.stateUpdateHandler = nil
+            probe.connection.viabilityUpdateHandler = nil
+            probe.connection.cancel()
         }
     }
 
     // MARK: - Connection Establishment & Arbitration
 
     private func attemptOutboundConnectLocked() {
-        guard isRunning, !isSleeping, activePeer == nil else { return }
+        guard isRunning, networkActive, !isSleeping, hasValidPairingCode, activePeer == nil else { return }
 
         let pinned = config.pinnedInterfaceName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let explicitPin = (pinned?.isEmpty == false) ? pinned : nil
@@ -950,40 +1240,51 @@ public final class LinkManager: @unchecked Sendable {
         let manualHost = config.manualPeerHost.trimmingCharacters(in: .whitespacesAndNewlines)
         if !manualHost.isEmpty, let port = NWEndpoint.Port(rawValue: config.manualPeerPort) {
             let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(manualHost), port: port)
-            dialOutboundLocked(
+            _ = dialOutboundLocked(
                 endpoint: endpoint,
                 label: "\(manualHost):\(config.manualPeerPort)",
                 targetKey: "manual:\(manualHost):\(config.manualPeerPort)",
                 requiredInterfaceName: explicitPin,
-                isUpgradeProbe: false
+                isUpgradeProbe: false,
+                upgradeExpectedPeerID: nil
             )
             return
         }
 
-        for (remotePeerID, info) in discoveredPeers {
+        // S1-21 fix: deterministically iterate ALL discovered candidates; skip failed/revoked/pending ones instead of early returning!
+        for (remotePeerID, info) in discoveredPeers.sorted(by: { $0.key < $1.key }) {
             if remotePeerID == localIdentity.peerID { continue }
-            if localIdentity.peerID < remotePeerID || remotePeerID.contains("bonjour") {
-                dialOutboundLocked(
-                    endpoint: info.endpoint,
-                    label: info.name,
-                    targetKey: "bonjour:\(remotePeerID)",
-                    requiredInterfaceName: explicitPin,
-                    isUpgradeProbe: false
-                )
+            if !remotePeerID.contains("bonjour") && !isPeerAllowedLocked(peerID: remotePeerID) { continue }
+            guard localIdentity.peerID < remotePeerID || remotePeerID.contains("bonjour") else { continue }
+            let targetKey = "bonjour:\(remotePeerID)"
+            if authFailedTargetKeys.contains(targetKey) || pendingTargetKeys.contains(targetKey) {
+                continue
+            }
+            if dialOutboundLocked(
+                endpoint: info.endpoint,
+                label: info.name,
+                targetKey: targetKey,
+                requiredInterfaceName: explicitPin,
+                isUpgradeProbe: false,
+                upgradeExpectedPeerID: nil
+            ) {
                 return
             }
         }
     }
 
+    @discardableResult
     private func dialOutboundLocked(
         endpoint: NWEndpoint,
         label: String,
         targetKey: String,
         requiredInterfaceName: String?,
-        isUpgradeProbe: Bool
-    ) {
-        guard !pendingTargetKeys.contains(targetKey), !authFailedTargetKeys.contains(targetKey) else { return }
-        guard let params = makeParametersLocked(requiredInterfaceName: requiredInterfaceName) else { return }
+        isUpgradeProbe: Bool,
+        upgradeExpectedPeerID: String?
+    ) -> Bool {
+        guard hasValidPairingCode else { return false }
+        guard !pendingTargetKeys.contains(targetKey), !authFailedTargetKeys.contains(targetKey) else { return false }
+        guard let params = makeParametersLocked(requiredInterfaceName: requiredInterfaceName) else { return false }
         pendingTargetKeys.insert(targetKey)
 
         let nwConn = NWConnection(to: endpoint, using: params)
@@ -992,7 +1293,9 @@ public final class LinkManager: @unchecked Sendable {
             role: .client,
             generation: generation,
             targetKey: targetKey,
-            isUpgradeProbe: isUpgradeProbe
+            isUpgradeProbe: isUpgradeProbe,
+            upgradeExpectedPeerID: upgradeExpectedPeerID,
+            requestedInterfaceName: requiredInterfaceName
         )
         pendingByID[peerConn.id] = peerConn
         if !isUpgradeProbe {
@@ -1002,15 +1305,23 @@ public final class LinkManager: @unchecked Sendable {
         setupConnectionHandlersLocked(peerConn)
         startHandshakeDeadlineLocked(for: peerConn, timeoutSeconds: 6.0)
         nwConn.start(queue: queue)
+        return true
     }
 
     private func handleIncomingConnectionLocked(_ nwConn: NWConnection) {
+        guard hasValidPairingCode else {
+            nwConn.cancel()
+            return
+        }
+        let pinned = config.pinnedInterfaceName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let explicitPin = (pinned?.isEmpty == false) ? pinned : nil
         let key = "inbound:\(UUID().uuidString)"
         let peerConn = ActivePeerConnection(
             connection: nwConn,
             role: .server,
             generation: generation,
-            targetKey: key
+            targetKey: key,
+            requestedInterfaceName: explicitPin
         )
         pendingByID[peerConn.id] = peerConn
         setupConnectionHandlersLocked(peerConn)
@@ -1022,7 +1333,7 @@ public final class LinkManager: @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + timeoutSeconds)
         timer.setEventHandler { [weak self, weak peerConn] in
-            guard let self, let peerConn, !peerConn.handshakeCompleted else { return }
+            guard let self, let peerConn, (!peerConn.handshakeCompleted || peerConn.awaitingUpgradeConfirmFromServer) else { return }
             self.dropConnectionLocked(peerConn, reason: "连接或握手超时")
         }
         timer.resume()
@@ -1032,7 +1343,7 @@ public final class LinkManager: @unchecked Sendable {
     private func setupConnectionHandlersLocked(_ peerConn: ActivePeerConnection) {
         let connGen = peerConn.generation
         peerConn.connection.stateUpdateHandler = { [weak self, weak peerConn] state in
-            guard let self, let peerConn, self.generation == connGen else { return }
+            guard let self, let peerConn, self.generation == connGen, !peerConn.isClosed else { return }
             switch state {
             case .ready:
                 self.updateInterfaceMetadataLocked(for: peerConn)
@@ -1053,7 +1364,7 @@ public final class LinkManager: @unchecked Sendable {
             }
         }
         peerConn.connection.viabilityUpdateHandler = { [weak self, weak peerConn] isViable in
-            guard let self, let peerConn, self.generation == connGen else { return }
+            guard let self, let peerConn, self.generation == connGen, !peerConn.isClosed else { return }
             if !isViable && peerConn.handshakeCompleted {
                 self.dropConnectionLocked(peerConn, reason: "网络路径失效")
             }
@@ -1061,39 +1372,59 @@ public final class LinkManager: @unchecked Sendable {
     }
 
     private func updateInterfaceMetadataLocked(for peerConn: ActivePeerConnection) {
-        let inspected = NetworkInterfaceInspector.activeInterfaces(includeIPv6: true)
+        let inspected = NetworkInterfaceInspector.activeInterfaces(includeIPv6: true, includeLinkLocalIPv6: true)
 
+        // Primary truth: match actual TCP localEndpoint IP against live interface addresses
         if let path = peerConn.connection.currentPath,
            case .hostPort(let localHost, _) = path.localEndpoint {
             let rawHost = "\(localHost)".split(separator: "%").first.map(String.init) ?? ""
             if let matched = inspected.first(where: { $0.address == rawHost }) {
                 peerConn.interfaceName = matched.name
                 peerConn.linkTier = matched.tier
+                if activePeer?.id == peerConn.id { syncActiveSummaryLocked() }
                 return
             }
         }
-        if let path = peerConn.connection.currentPath,
-           let iface = path.availableInterfaces.first(where: { $0.type != .loopback && !$0.name.hasPrefix("lo") }) {
-            peerConn.interfaceName = iface.name
-            let match = inspected.first { $0.name == iface.name }
-            peerConn.linkTier = match?.tier ?? NetworkInterfaceInspector.classify(name: iface.name)
+        // Secondary truth: explicit requested interface bound via `requiredLocalEndpoint`
+        if let reqIface = peerConn.requestedInterfaceName, !reqIface.isEmpty {
+            let matched = inspected.first { $0.name == reqIface }
+            peerConn.interfaceName = reqIface
+            peerConn.linkTier = matched?.tier ?? .other
+            if activePeer?.id == peerConn.id { syncActiveSummaryLocked() }
             return
         }
-        if let pinned = config.pinnedInterfaceName, !pinned.isEmpty {
-            peerConn.interfaceName = pinned
-            peerConn.linkTier = NetworkInterfaceInspector.classify(name: pinned)
+        // S2 fix: Do NOT blindly guess `path.availableInterfaces.first` when localEndpoint is unavailable!
+        if let path = peerConn.connection.currentPath {
+            if path.usesInterfaceType(.wifi) {
+                peerConn.interfaceName = "wifi"
+                peerConn.linkTier = .wifi
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                peerConn.interfaceName = "ethernet"
+                peerConn.linkTier = .wiredEthernet
+            } else {
+                peerConn.interfaceName = "auto"
+                peerConn.linkTier = .other
+            }
+        } else {
+            peerConn.interfaceName = "auto"
+            peerConn.linkTier = .other
         }
+        if activePeer?.id == peerConn.id { syncActiveSummaryLocked() }
     }
 
     private func sendClientHandshakeInitLocked(_ peerConn: ActivePeerConnection) {
-        let (initMsg, privKey) = PairingCrypto.makeClientInit(
-            identity: localIdentity,
-            pairingCode: config.pairingCode
-        )
-        peerConn.clientPrivateKey = privKey
-        peerConn.clientNonce = initMsg.clientNonce
-
+        guard hasValidPairingCode else {
+            dropConnectionLocked(peerConn, reason: "缺少有效配对码")
+            return
+        }
         do {
+            let (initMsg, privKey) = try PairingCrypto.makeClientInit(
+                identity: localIdentity,
+                pairingCode: config.pairingCode
+            )
+            peerConn.clientPrivateKey = privKey
+            peerConn.clientNonce = initMsg.clientNonce
+
             let payload = try JSONEncoder().encode(initMsg)
             let frame = WireFrame(type: .handshakeInit, hlc: clock.tick(), payload: payload)
             let wire = try FrameCodec.encodeWirePacket(body: FrameCodec.encodeEnvelope(frame))
@@ -1106,10 +1437,11 @@ public final class LinkManager: @unchecked Sendable {
     private func receiveLoopLocked(_ peerConn: ActivePeerConnection) {
         let connGen = peerConn.generation
         peerConn.connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self, weak peerConn] content, _, isComplete, error in
-            guard let self, let peerConn, self.generation == connGen else { return }
+            guard let self, let peerConn, self.generation == connGen, !peerConn.isClosed else { return }
             if let data = content, !data.isEmpty {
                 peerConn.lastInboundActivity = Date()
                 self.processIncomingBytesLocked(data, on: peerConn)
+                if peerConn.isClosed { return }
             }
             if let error {
                 self.dropConnectionLocked(peerConn, reason: error.localizedDescription)
@@ -1127,6 +1459,8 @@ public final class LinkManager: @unchecked Sendable {
         do {
             let bodies = try peerConn.frameBuffer.append(data)
             for body in bodies {
+                // S1-05 fix: immediately stop processing remaining batched frames if connection was closed/rejected!
+                guard !peerConn.isClosed else { break }
                 if peerConn.session == nil {
                     try handleCleartextHandshakeBodyLocked(body, on: peerConn)
                 } else {
@@ -1140,11 +1474,13 @@ public final class LinkManager: @unchecked Sendable {
             }
         } catch let err as MacLinkError {
             if case .authenticationFailed = err {
-                if !peerConn.targetKey.hasPrefix("inbound:") {
+                if peerConn.targetKey.hasPrefix("inbound:") {
+                    lastInboundAuthFailureAt = Date()
+                } else {
                     authFailedTargetKeys.insert(peerConn.targetKey)
                 }
                 if activePeer == nil {
-                    notifyState(.authFailed("配对码校验失败，请核对两台 Mac 配对码一致"))
+                    notifyState(.authFailed("配对校验失败或设备未授权，请核对配对码与信任列表"))
                 }
             }
             dropConnectionLocked(peerConn, reason: err.localizedDescription)
@@ -1154,6 +1490,9 @@ public final class LinkManager: @unchecked Sendable {
     }
 
     private func handleCleartextHandshakeBodyLocked(_ body: Data, on peerConn: ActivePeerConnection) throws {
+        guard hasValidPairingCode else {
+            throw MacLinkError.authenticationFailed
+        }
         let frame = try FrameCodec.decodeEnvelope(body)
         switch (peerConn.role, frame.type) {
         case (.server, .handshakeInit):
@@ -1161,8 +1500,9 @@ public final class LinkManager: @unchecked Sendable {
             guard initMsg.identity.protocolVersion == MacLinkConstants.protocolVersion else {
                 throw MacLinkError.unsupportedProtocolVersion(initMsg.identity.protocolVersion)
             }
-            if initMsg.identity.peerID == localIdentity.peerID {
-                throw MacLinkError.invalidPayload("Self connection rejected")
+            // S1-12 fix: enforce trust/revocation policy BEFORE accepting handshake!
+            guard isPeerAllowedLocked(peerID: initMsg.identity.peerID) else {
+                throw MacLinkError.authenticationFailed
             }
             let (acceptMsg, session) = try PairingCrypto.acceptClientInit(
                 initMsg,
@@ -1184,6 +1524,16 @@ public final class LinkManager: @unchecked Sendable {
             guard acceptMsg.identity.protocolVersion == MacLinkConstants.protocolVersion else {
                 throw MacLinkError.unsupportedProtocolVersion(acceptMsg.identity.protocolVersion)
             }
+            // S1-12 fix: verify remote server identity against trust/revocation policy!
+            guard isPeerAllowedLocked(peerID: acceptMsg.identity.peerID) else {
+                throw MacLinkError.authenticationFailed
+            }
+            if peerConn.isUpgradeProbe,
+               let expected = peerConn.upgradeExpectedPeerID,
+               acceptMsg.identity.peerID != expected {
+                throw MacLinkError.authenticationFailed
+            }
+
             let session = try PairingCrypto.finalizeClient(
                 acceptMsg: acceptMsg,
                 clientPrivateKey: privKey,
@@ -1193,7 +1543,10 @@ public final class LinkManager: @unchecked Sendable {
             peerConn.clientPrivateKey = nil
             peerConn.session = session
 
-            let confirm = HandshakeConfirmPayload(peerID: localIdentity.peerID)
+            let confirm = HandshakeConfirmPayload(
+                peerID: localIdentity.peerID,
+                isUpgradeProbe: peerConn.isUpgradeProbe ? true : nil
+            )
             let confirmBytes = try JSONEncoder().encode(confirm)
             let encFrame = WireFrame(type: .handshakeConfirm, hlc: clock.tick(), payload: confirmBytes)
             let encBody = try session.encrypt(encFrame)
@@ -1201,83 +1554,174 @@ public final class LinkManager: @unchecked Sendable {
             sendRawLocked(wire, on: peerConn, completion: nil)
 
             peerConn.handshakeCompleted = true
-            peerConn.handshakeDeadlineTimer?.cancel()
-            peerConn.handshakeDeadlineTimer = nil
-            promoteToActivePeerLocked(peerConn)
+            if peerConn.isUpgradeProbe {
+                // S1-05 fix: keep old activePeer intact until server explicitly confirms upgrade via reverse handshakeConfirm!
+                peerConn.awaitingUpgradeConfirmFromServer = true
+            } else {
+                peerConn.handshakeDeadlineTimer?.cancel()
+                peerConn.handshakeDeadlineTimer = nil
+                promoteToActivePeerLocked(peerConn, forceServerConfirmedUpgrade: false)
+            }
 
         default:
             throw MacLinkError.invalidPayload("Unexpected handshake frame type \(frame.type)")
         }
     }
 
-    private func promoteToActivePeerLocked(_ peerConn: ActivePeerConnection) {
+    @discardableResult
+    private func promoteToActivePeerLocked(
+        _ peerConn: ActivePeerConnection,
+        forceServerConfirmedUpgrade: Bool
+    ) -> Bool {
         pendingByID.removeValue(forKey: peerConn.id)
         pendingTargetKeys.remove(peerConn.targetKey)
         updateInterfaceMetadataLocked(for: peerConn)
 
-        if let existing = activePeer, existing.id != peerConn.id,
-           let existingRemote = existing.session?.remoteIdentity.peerID,
-           let newRemote = peerConn.session?.remoteIdentity.peerID,
-           existingRemote == newRemote {
-            // S1-05 fix: BOTH sender and receiver protect in-flight transfers before swapping links!
-            if existing.hasActiveTransfers {
-                peerConn.cleanupAllTransfers()
-                peerConn.connection.stateUpdateHandler = nil
-                peerConn.connection.cancel()
-                return
-            }
-            if peerConn.linkTier < existing.linkTier {
+        guard let newRemote = peerConn.session?.remoteIdentity.peerID,
+              isPeerAllowedLocked(peerID: newRemote) else {
+            peerConn.cleanupAllTransfers()
+            peerConn.connection.stateUpdateHandler = nil
+            peerConn.connection.viabilityUpdateHandler = nil
+            peerConn.connection.cancel()
+            return false
+        }
+
+        if let existing = activePeer, existing.id != peerConn.id {
+            let existingRemote = existing.session?.remoteIdentity.peerID
+
+            if forceServerConfirmedUpgrade {
+                // Server already committed the upgrade and closed its old socket; switch cleanly so we never kill both links!
                 existing.cleanupAllTransfers()
                 existing.connection.stateUpdateHandler = nil
+                existing.connection.viabilityUpdateHandler = nil
                 existing.connection.cancel()
-            } else if peerConn.linkTier > existing.linkTier {
-                peerConn.cleanupAllTransfers()
-                peerConn.connection.stateUpdateHandler = nil
-                peerConn.connection.cancel()
-                return
             } else {
-                let keepNew = (localIdentity.peerID < newRemote) ? (peerConn.role == .client) : (peerConn.role == .server)
-                if keepNew {
-                    existing.cleanupAllTransfers()
-                    existing.connection.stateUpdateHandler = nil
-                    existing.connection.cancel()
-                } else {
+                // S1-05 fix: NEVER tear down an active transfer on existing connection (for EITHER same peer OR different peer!)
+                if existing.hasActiveTransfers {
                     peerConn.cleanupAllTransfers()
                     peerConn.connection.stateUpdateHandler = nil
+                    peerConn.connection.viabilityUpdateHandler = nil
                     peerConn.connection.cancel()
-                    return
+                    return false
+                }
+                if existingRemote == newRemote {
+                    if peerConn.linkTier < existing.linkTier {
+                        existing.cleanupAllTransfers()
+                        existing.connection.stateUpdateHandler = nil
+                        existing.connection.viabilityUpdateHandler = nil
+                        existing.connection.cancel()
+                    } else if peerConn.linkTier > existing.linkTier {
+                        peerConn.cleanupAllTransfers()
+                        peerConn.connection.stateUpdateHandler = nil
+                        peerConn.connection.viabilityUpdateHandler = nil
+                        peerConn.connection.cancel()
+                        return false
+                    } else {
+                        let keepNew = (localIdentity.peerID < newRemote) ? (peerConn.role == .client) : (peerConn.role == .server)
+                        if keepNew {
+                            existing.cleanupAllTransfers()
+                            existing.connection.stateUpdateHandler = nil
+                            existing.connection.viabilityUpdateHandler = nil
+                            existing.connection.cancel()
+                        } else {
+                            peerConn.cleanupAllTransfers()
+                            peerConn.connection.stateUpdateHandler = nil
+                            peerConn.connection.viabilityUpdateHandler = nil
+                            peerConn.connection.cancel()
+                            return false
+                        }
+                    }
+                } else {
+                    existing.cleanupAllTransfers()
+                    existing.connection.stateUpdateHandler = nil
+                    existing.connection.viabilityUpdateHandler = nil
+                    existing.connection.cancel()
                 }
             }
-        } else if let existing = activePeer, existing.id != peerConn.id {
-            existing.cleanupAllTransfers()
-            existing.connection.stateUpdateHandler = nil
-            existing.connection.cancel()
         }
 
         authFailedTargetKeys.remove(peerConn.targetKey)
+        lastInboundAuthFailureAt = .distantPast
         activePeer = peerConn
         reconnectBackoffIndex = 0
+        syncActiveSummaryLocked()
         notifyActiveStateLocked(peerConn)
         sendPingAndSweepStaleTransfersLocked()
+        return true
     }
 
     // MARK: - Encrypted Frame Dispatch
 
     private func handleEncryptedFrameLocked(_ frame: WireFrame, on peerConn: ActivePeerConnection) throws {
-        // S1-12 fix: strictly block ANY business frame before handshakeConfirm completes!
+        // S1-12: strictly block ANY business frame before handshakeConfirm completes!
         if !peerConn.handshakeCompleted {
             guard peerConn.role == .server, frame.type == .handshakeConfirm else {
                 throw MacLinkError.authenticationFailed
             }
             let confirm = try JSONDecoder().decode(HandshakeConfirmPayload.self, from: frame.payload)
-            guard confirm.protocolVersion == MacLinkConstants.protocolVersion,
-                  confirm.peerID == peerConn.session?.remoteIdentity.peerID else {
+            guard let session = peerConn.session,
+                  confirm.protocolVersion == MacLinkConstants.protocolVersion,
+                  confirm.peerID == session.remoteIdentity.peerID,
+                  isPeerAllowedLocked(peerID: confirm.peerID) else {
                 throw MacLinkError.authenticationFailed
             }
             peerConn.handshakeCompleted = true
             peerConn.handshakeDeadlineTimer?.cancel()
             peerConn.handshakeDeadlineTimer = nil
-            promoteToActivePeerLocked(peerConn)
+
+            if confirm.isUpgradeProbe == true {
+                // S1-05 fix: Server arbitrates upgrade atomically and sends reverse handshakeConfirm ONLY if accepted!
+                let canAcceptUpgrade: Bool
+                if let existing = activePeer, existing.id != peerConn.id {
+                    updateInterfaceMetadataLocked(for: peerConn)
+                    canAcceptUpgrade = (!existing.hasActiveTransfers)
+                        && (existing.session?.remoteIdentity.peerID == confirm.peerID)
+                        && (peerConn.linkTier < existing.linkTier)
+                } else {
+                    canAcceptUpgrade = true
+                }
+                guard canAcceptUpgrade else {
+                    peerConn.cleanupAllTransfers()
+                    peerConn.connection.stateUpdateHandler = nil
+                    peerConn.connection.viabilityUpdateHandler = nil
+                    peerConn.connection.cancel()
+                    pendingByID.removeValue(forKey: peerConn.id)
+                    pendingTargetKeys.remove(peerConn.targetKey)
+                    return
+                }
+                let ackConfirm = HandshakeConfirmPayload(peerID: localIdentity.peerID, isUpgradeProbe: true)
+                let ackBytes = try JSONEncoder().encode(ackConfirm)
+                let ackFrame = WireFrame(type: .handshakeConfirm, hlc: clock.tick(), payload: ackBytes)
+                let wire = try FrameCodec.encodeWirePacket(body: try session.encrypt(ackFrame))
+                sendRawLocked(wire, on: peerConn, completion: nil)
+                _ = promoteToActivePeerLocked(peerConn, forceServerConfirmedUpgrade: true)
+                return
+            }
+
+            _ = promoteToActivePeerLocked(peerConn, forceServerConfirmedUpgrade: false)
+            return
+        }
+
+        // S1-05: handle client-side reverse handshakeConfirm for pending upgrade probe
+        if peerConn.role == .client && peerConn.awaitingUpgradeConfirmFromServer {
+            guard frame.type == .handshakeConfirm else {
+                throw MacLinkError.invalidPayload("Expected server upgrade handshakeConfirm")
+            }
+            let confirm = try JSONDecoder().decode(HandshakeConfirmPayload.self, from: frame.payload)
+            guard confirm.protocolVersion == MacLinkConstants.protocolVersion,
+                  confirm.peerID == peerConn.session?.remoteIdentity.peerID,
+                  isPeerAllowedLocked(peerID: confirm.peerID) else {
+                throw MacLinkError.authenticationFailed
+            }
+            peerConn.awaitingUpgradeConfirmFromServer = false
+            peerConn.handshakeDeadlineTimer?.cancel()
+            peerConn.handshakeDeadlineTimer = nil
+            _ = promoteToActivePeerLocked(peerConn, forceServerConfirmedUpgrade: true)
+            return
+        }
+
+        // S1-05: strictly ignore business frames arriving on any non-active connection!
+        guard activePeer?.id == peerConn.id else {
             return
         }
 
@@ -1300,11 +1744,18 @@ public final class LinkManager: @unchecked Sendable {
             }
 
         case .clipOffer:
-            guard let offer = try? JSONDecoder().decode(ClipOfferPayload.self, from: frame.payload) else { return }
-            // S0-03 fix: never allow concealed file archives to touch disk!
-            if offer.isConcealed && offer.kind == .files {
+            guard let offer = try? JSONDecoder().decode(ClipOfferPayload.self, from: frame.payload),
+                  let authedPeerID = peerConn.session?.remoteIdentity.peerID else { return }
+            // S0-09 fix: verify offer.originPeerID matches authenticated session peerID!
+            guard offer.originPeerID == authedPeerID else { return }
+            // S0-03 fix: reject concealed file archives AND reject concealed clips when password sync is disabled!
+            if offer.isConcealed && (offer.kind == .files || !concealedSyncEnabled) {
+                sendCancelControlLocked(transferID: offer.transferID, reason: "concealed_rejected", on: peerConn)
                 return
             }
+            // S1-18 fix: reject duplicate active transferID so existing state/.part is NEVER overwritten!
+            guard peerConn.incomingTransfers[offer.transferID] == nil else { return }
+
             let limit: UInt64
             let diskBacked: Bool
             switch offer.kind {
@@ -1319,6 +1770,20 @@ public final class LinkManager: @unchecked Sendable {
                 diskBacked = true
             }
             guard offer.totalBytes <= limit, peerConn.incomingTransfers.count < 6 else { return }
+            // S1-03 fix: enforce total inbound memory & disk budgets (including pending ready files on disk!)
+            if diskBacked {
+                let usedDisk = saturatingAdd(peerConn.totalInboundDiskBytes(), readyDirectoryBytes())
+                guard saturatingAdd(usedDisk, offer.totalBytes) <= MacLinkConstants.maxInboundDiskBytes else {
+                    sendCancelControlLocked(transferID: offer.transferID, reason: "disk_budget_exceeded", on: peerConn)
+                    return
+                }
+            } else {
+                let usedMem = peerConn.totalInboundMemoryBytes()
+                guard saturatingAdd(usedMem, offer.totalBytes) <= MacLinkConstants.maxInboundMemoryBytes else {
+                    sendCancelControlLocked(transferID: offer.transferID, reason: "memory_budget_exceeded", on: peerConn)
+                    return
+                }
+            }
             if let rx = try? IncomingStreamingTransfer(
                 transferID: offer.transferID,
                 kind: .clipboard(offer, frame.hlc),
@@ -1332,9 +1797,23 @@ public final class LinkManager: @unchecked Sendable {
             }
 
         case .fileDropOffer:
-            guard let offer = try? JSONDecoder().decode(FileDropOfferPayload.self, from: frame.payload) else { return }
-            guard offer.totalBytes <= MacLinkConstants.maxArchiveWireBytes, peerConn.incomingTransfers.count < 6 else {
-                sendFileDropAck(FileDropAckPayload(transferID: offer.transferID, succeeded: false, errorMessage: "文件超过体积限制或并发队列已满"))
+            guard let offer = try? JSONDecoder().decode(FileDropOfferPayload.self, from: frame.payload),
+                  let authedPeerID = peerConn.session?.remoteIdentity.peerID else { return }
+            // S0-09 fix: verify originPeerID matches authenticated session peerID and send errors synchronously on `peerConn`!
+            guard offer.originPeerID == authedPeerID else {
+                sendFileDropAckLocked(FileDropAckPayload(transferID: offer.transferID, succeeded: false, errorMessage: "发送方身份校验不一致"), on: peerConn)
+                return
+            }
+            // S1-18 fix: reject duplicate active transferID!
+            guard peerConn.incomingTransfers[offer.transferID] == nil else {
+                sendFileDropAckLocked(FileDropAckPayload(transferID: offer.transferID, succeeded: false, errorMessage: "重复的传输 ID"), on: peerConn)
+                return
+            }
+            let usedDisk = saturatingAdd(peerConn.totalInboundDiskBytes(), readyDirectoryBytes())
+            guard offer.totalBytes <= MacLinkConstants.maxArchiveWireBytes,
+                  peerConn.incomingTransfers.count < 6,
+                  saturatingAdd(usedDisk, offer.totalBytes) <= MacLinkConstants.maxInboundDiskBytes else {
+                sendFileDropAckLocked(FileDropAckPayload(transferID: offer.transferID, succeeded: false, errorMessage: "文件超过体积限制或接收磁盘预算已满"), on: peerConn)
                 return
             }
             do {
@@ -1349,7 +1828,7 @@ public final class LinkManager: @unchecked Sendable {
                 )
                 peerConn.incomingTransfers[offer.transferID] = rx
             } catch {
-                sendFileDropAck(FileDropAckPayload(transferID: offer.transferID, succeeded: false, errorMessage: error.localizedDescription))
+                sendFileDropAckLocked(FileDropAckPayload(transferID: offer.transferID, succeeded: false, errorMessage: error.localizedDescription), on: peerConn)
             }
 
         case .clipChunk:
@@ -1365,7 +1844,7 @@ public final class LinkManager: @unchecked Sendable {
             } catch {
                 peerConn.incomingTransfers.removeValue(forKey: transferID)?.abortAndCleanup()
                 if case .fileDrop(let dropOffer) = rx.kind {
-                    sendFileDropAck(FileDropAckPayload(transferID: dropOffer.transferID, succeeded: false, errorMessage: error.localizedDescription))
+                    sendFileDropAckLocked(FileDropAckPayload(transferID: dropOffer.transferID, succeeded: false, errorMessage: error.localizedDescription), on: peerConn)
                 }
             }
 
@@ -1401,31 +1880,83 @@ public final class LinkManager: @unchecked Sendable {
 
     private func finalizeIncomingTransferLocked(transferID: UUID, commitSHA: String?, on peerConn: ActivePeerConnection) {
         guard let rx = peerConn.incomingTransfers.removeValue(forKey: transferID) else { return }
+        guard let authedPeerID = peerConn.session?.remoteIdentity.peerID else {
+            rx.abortAndCleanup()
+            return
+        }
+        // S0-03 fix: re-check concealed policy right before delivering incoming concealed clipboard item!
+        if rx.isConcealed && !concealedSyncEnabled {
+            rx.abortAndCleanup()
+            return
+        }
         do {
             let source = try rx.finalize(commitSHA256: commitSHA, readyDirectory: rxReadyDir)
             switch rx.kind {
             case .clipboard(let offer, let hlc):
-                delegate?.linkManager(self, didReceiveClipboard: ReceivedClipboardTransfer(offer: offer, hlc: hlc, payload: source))
+                delegate?.linkManager(
+                    self,
+                    didReceiveClipboard: ReceivedClipboardTransfer(
+                        offer: offer,
+                        hlc: hlc,
+                        payload: source,
+                        authenticatedPeerID: authedPeerID
+                    )
+                )
             case .fileDrop(let offer):
                 if case .file(let url, _, _) = source {
-                    delegate?.linkManager(self, didReceiveFileDrop: ReceivedFileDrop(offer: offer, archiveURL: url))
+                    delegate?.linkManager(
+                        self,
+                        didReceiveFileDrop: ReceivedFileDrop(
+                            offer: offer,
+                            archiveURL: url,
+                            authenticatedPeerID: authedPeerID
+                        )
+                    )
                 }
             }
         } catch {
             rx.abortAndCleanup()
             if case .fileDrop(let dropOffer) = rx.kind {
-                sendFileDropAck(FileDropAckPayload(transferID: dropOffer.transferID, succeeded: false, errorMessage: error.localizedDescription))
+                sendFileDropAckLocked(FileDropAckPayload(transferID: dropOffer.transferID, succeeded: false, errorMessage: error.localizedDescription), on: peerConn)
             }
         }
     }
 
     // MARK: - Priority Control + Interleaved Small Clips + Backpressure Large Streams
 
-    private func sendCancelControlLocked(transferID: UUID, reason: String, on peerConn: ActivePeerConnection) {
+    private func enqueueCancelControlWithoutPumpLocked(transferID: UUID, reason: String, on peerConn: ActivePeerConnection) {
         let cancel = TransferCancelPayload(transferID: transferID, reason: reason)
         if let bytes = try? JSONEncoder().encode(cancel) {
-            enqueueControlFrameLocked(type: .transferCancel, payload: bytes, on: peerConn)
+            appendControlFrameLocked(type: .transferCancel, payload: bytes, on: peerConn)
         }
+    }
+
+    private func sendCancelControlLocked(transferID: UUID, reason: String, on peerConn: ActivePeerConnection) {
+        enqueueCancelControlWithoutPumpLocked(transferID: transferID, reason: reason, on: peerConn)
+        pumpOutboundLocked(on: peerConn)
+    }
+
+    private func appendControlFrameLocked(
+        type: FrameType,
+        payload: Data,
+        on peerConn: ActivePeerConnection
+    ) {
+        guard !peerConn.isClosed, peerConn.session != nil else { return }
+        // S1-03 fix: enforce bounded control queue (count + byte budget); drop redundant pings first if full
+        if peerConn.controlSendQueue.count >= MacLinkConstants.maxControlQueueCount
+            || peerConn.controlSendQueueBytes + payload.count > MacLinkConstants.maxControlQueueBytes {
+            if type == .ping || type == .peerStatus {
+                return
+            }
+            if let pingIdx = peerConn.controlSendQueue.firstIndex(where: { $0.type == .ping || $0.type == .peerStatus }) {
+                let removed = peerConn.controlSendQueue.remove(at: pingIdx)
+                peerConn.controlSendQueueBytes = max(0, peerConn.controlSendQueueBytes - removed.payload.count)
+            } else {
+                return
+            }
+        }
+        peerConn.controlSendQueue.append((type, payload))
+        peerConn.controlSendQueueBytes += payload.count
     }
 
     private func enqueueControlFrameLocked(
@@ -1433,36 +1964,47 @@ public final class LinkManager: @unchecked Sendable {
         payload: Data,
         on explicitPeer: ActivePeerConnection? = nil
     ) {
-        guard let peerConn = explicitPeer ?? activePeer, peerConn.session != nil else { return }
-        peerConn.controlSendQueue.append((type, payload))
+        guard let peerConn = explicitPeer ?? activePeer, !peerConn.isClosed, peerConn.session != nil else { return }
+        appendControlFrameLocked(type: type, payload: payload, on: peerConn)
         pumpOutboundLocked(on: peerConn)
     }
 
     private func pumpOutboundLocked(on peerConn: ActivePeerConnection) {
-        guard let session = peerConn.session else { return }
+        guard !peerConn.isClosed, let session = peerConn.session else { return }
 
-        // 1. Drain high-priority control frames FIRST (ping/pong/ACK/cancel never wait!)
+        // 1. Drain high-priority control frames FIRST (ping/pong/ACK/cancel NEVER wait behind data!)
         if !peerConn.controlSendInFlight, !peerConn.controlSendQueue.isEmpty {
             let item = peerConn.controlSendQueue.removeFirst()
+            peerConn.controlSendQueueBytes = max(0, peerConn.controlSendQueueBytes - item.payload.count)
             peerConn.controlSendInFlight = true
+            peerConn.controlSendStartedAt = Date()
             do {
                 let frame = WireFrame(type: item.type, hlc: clock.tick(), payload: item.payload)
                 let wire = try FrameCodec.encodeWirePacket(body: try session.encrypt(frame))
                 sendRawLocked(wire, on: peerConn) { [weak self, weak peerConn] in
                     guard let self, let peerConn else { return }
                     peerConn.controlSendInFlight = false
+                    peerConn.controlSendStartedAt = nil
                     self.pumpOutboundLocked(on: peerConn)
                 }
             } catch {
                 peerConn.controlSendInFlight = false
+                peerConn.controlSendStartedAt = nil
                 dropConnectionLocked(peerConn, reason: error.localizedDescription)
                 return
             }
         }
 
-        // 2. S1-01 fix: Interleave short clipboard items IMMEDIATELY between chunks of any active large file!
+        // S0-03 fix: NEVER submit new data frames while a control frame (such as transferCancel) is in-flight or queued!
+        if peerConn.controlSendInFlight || !peerConn.controlSendQueue.isEmpty {
+            return
+        }
+
+        // 2. S1-01: Interleave short clipboard items IMMEDIATELY between chunks of any active large file
         if peerConn.activeSmallOutbound == nil, !peerConn.smallOutboundQueue.isEmpty {
-            peerConn.activeSmallOutbound = peerConn.smallOutboundQueue.removeFirst()
+            let nextSmall = peerConn.smallOutboundQueue.removeFirst()
+            nextSmall.lastProgressAt = Date()
+            peerConn.activeSmallOutbound = nextSmall
         }
         if let small = peerConn.activeSmallOutbound {
             pumpSingleTransferLocked(small, isSmallLane: true, session: session, on: peerConn)
@@ -1470,7 +2012,9 @@ public final class LinkManager: @unchecked Sendable {
 
         // 3. Pump large streaming transfer with sliding 4-chunk (2 MiB) backpressure window
         if peerConn.activeLargeOutbound == nil, !peerConn.largeOutboundQueue.isEmpty {
-            peerConn.activeLargeOutbound = peerConn.largeOutboundQueue.removeFirst()
+            let nextLarge = peerConn.largeOutboundQueue.removeFirst()
+            nextLarge.lastProgressAt = Date()
+            peerConn.activeLargeOutbound = nextLarge
         }
         if let large = peerConn.activeLargeOutbound {
             pumpSingleTransferLocked(large, isSmallLane: false, session: session, on: peerConn)
@@ -1494,6 +2038,7 @@ public final class LinkManager: @unchecked Sendable {
         // Offer frame
         if !transfer.offerSent {
             transfer.offerSent = true
+            transfer.lastProgressAt = Date()
             do {
                 let offerFrameType: FrameType
                 let offerData: Data
@@ -1515,19 +2060,21 @@ public final class LinkManager: @unchecked Sendable {
                     self.pumpOutboundLocked(on: peerConn)
                 }
             } catch {
-                // S1-19 fix: detach & cleanup BEFORE pumping next transfer!
                 clearSlot()
-                transfer.cleanup()
+                transfer.cleanup(completedNormally: false)
                 pumpOutboundLocked(on: peerConn)
                 return
             }
         }
 
-        // Backpressure-bounded chunk loop (large lane yields immediately if control or small lane has work!)
+        // Backpressure-bounded chunk loop (yields immediately if ANY control frame is queued/in-flight or small lane is active!)
         while transfer.nextChunkToSend < transfer.totalChunks
                 && transfer.inFlightChunks < MacLinkConstants.maxInFlightChunks {
-            if !peerConn.controlSendQueue.isEmpty { break }
-            if !isSmallLane && (peerConn.activeSmallOutbound != nil || !peerConn.smallOutboundQueue.isEmpty) { break }
+            if !peerConn.controlSendQueue.isEmpty || peerConn.controlSendInFlight { break }
+            if !isSmallLane && (peerConn.activeSmallOutbound != nil || !peerConn.smallOutboundQueue.isEmpty) {
+                transfer.lastProgressAt = Date()
+                break
+            }
 
             let chunkIdx = transfer.nextChunkToSend
             do {
@@ -1545,10 +2092,9 @@ public final class LinkManager: @unchecked Sendable {
                     self.pumpOutboundLocked(on: peerConn)
                 }
             } catch {
-                // S1-19 fix: clear slot and cleanup FIRST, then enqueue cancel control!
                 let failedID = transfer.transferID
                 clearSlot()
-                transfer.cleanup()
+                transfer.cleanup(completedNormally: false)
                 sendCancelControlLocked(transferID: failedID, reason: error.localizedDescription, on: peerConn)
                 return
             }
@@ -1584,20 +2130,28 @@ public final class LinkManager: @unchecked Sendable {
     private func sendRawLocked(_ wireData: Data, on peerConn: ActivePeerConnection, completion: (@Sendable () -> Void)?) {
         let connGen = peerConn.generation
         peerConn.connection.send(content: wireData, completion: .contentProcessed { [weak self, weak peerConn] error in
-            guard let self, let peerConn, self.generation == connGen else { return }
+            guard let self, let peerConn, self.generation == connGen, !peerConn.isClosed else { return }
             if let error {
                 self.dropConnectionLocked(peerConn, reason: error.localizedDescription)
                 return
             }
-            // S1-15 fix: do NOT touch `lastInboundActivity` here — only real inbound peer bytes prove liveness!
+            // S1-15: NEVER touch `lastInboundActivity` on outbound sends — only real inbound bytes prove liveness!
             completion?()
         })
     }
 
-    private func sendPingAndSweepStaleTransfersLocked() {
-        guard let peerConn = activePeer, peerConn.handshakeCompleted else { return }
+    private func sendPingAndSweepStaleTransfersLocked(outboundNowOffset: TimeInterval = 0) {
         let now = Date()
+        let outboundCheckNow = outboundNowOffset > 0 ? now.addingTimeInterval(outboundNowOffset) : now
+        // S1-18: periodic runtime sweep of aged orphaned `ready-*.mlar` files (>1 hour old)
+        if now.timeIntervalSince(lastReadySweepAt) > 300.0 {
+            lastReadySweepAt = now
+            cleanupOrphanedTempFiles(isColdStart: false)
+        }
 
+        guard let peerConn = activePeer, peerConn.handshakeCompleted else { return }
+
+        // 1. Sweep stale inbound transfers
         let staleIDs = peerConn.incomingTransfers.compactMap { id, rx in
             now.timeIntervalSince(rx.lastActivityAt) > 45.0 ? id : nil
         }
@@ -1605,7 +2159,40 @@ public final class LinkManager: @unchecked Sendable {
             peerConn.incomingTransfers.removeValue(forKey: id)?.abortAndCleanup()
         }
 
-        // Prune aged unanswered pings & check true inbound liveness!
+        // 2. S1-11 fix: enforce outbound stall timeout even when inbound heartbeats keep flowing!
+        let stallTimeout = MacLinkConstants.outboundStallTimeoutSeconds
+        if peerConn.controlSendInFlight,
+           let startedAt = peerConn.controlSendStartedAt,
+           outboundCheckNow.timeIntervalSince(startedAt) > stallTimeout {
+            dropConnectionLocked(peerConn, reason: "控制帧发送停滞超时")
+            return
+        }
+
+        var stalledCancelIDs: [UUID] = []
+        if let small = peerConn.activeSmallOutbound,
+           outboundCheckNow.timeIntervalSince(small.lastProgressAt) > stallTimeout {
+            stalledCancelIDs.append(small.transferID)
+            peerConn.activeSmallOutbound = nil
+            small.cleanup(completedNormally: false)
+        }
+        if let large = peerConn.activeLargeOutbound {
+            if peerConn.activeSmallOutbound != nil && large.inFlightChunks == 0 {
+                // Large stream is legitimately paused while small lane sends
+                large.lastProgressAt = now
+            } else if outboundCheckNow.timeIntervalSince(large.lastProgressAt) > stallTimeout {
+                stalledCancelIDs.append(large.transferID)
+                peerConn.activeLargeOutbound = nil
+                large.cleanup(completedNormally: false)
+            }
+        }
+        for id in stalledCancelIDs {
+            enqueueCancelControlWithoutPumpLocked(transferID: id, reason: "outbound_stalled", on: peerConn)
+        }
+        if !stalledCancelIDs.isEmpty {
+            pumpOutboundLocked(on: peerConn)
+        }
+
+        // 3. Prune aged unanswered pings & verify true inbound liveness
         if peerConn.pendingPings.count > 10 {
             let keepKeys = peerConn.pendingPings.keys.sorted().suffix(5)
             peerConn.pendingPings = peerConn.pendingPings.filter { keepKeys.contains($0.key) }
@@ -1623,6 +2210,34 @@ public final class LinkManager: @unchecked Sendable {
         }
     }
 
+    /// Test helper: allows unit/selftest suites to trigger the stall/ping sweep deterministically without waiting 30s.
+    public func runMaintenanceSweepForTesting(simulatedOutboundNowOffset: TimeInterval = 0) {
+        queue.sync {
+            sendPingAndSweepStaleTransfersLocked(outboundNowOffset: simulatedOutboundNowOffset)
+        }
+    }
+
+    private func shouldPreserveAuthFailedBannerLocked() -> Bool {
+        if Date().timeIntervalSince(lastInboundAuthFailureAt) < 10.0 {
+            return true
+        }
+        let manualHost = config.manualPeerHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !manualHost.isEmpty {
+            let key = "manual:\(manualHost):\(config.manualPeerPort)"
+            return authFailedTargetKeys.contains(key)
+        }
+        if !discoveredPeers.isEmpty {
+            let dialableKeys = discoveredPeers.keys.compactMap { pid -> String? in
+                guard pid != localIdentity.peerID, (localIdentity.peerID < pid || pid.contains("bonjour")) else { return nil }
+                return "bonjour:\(pid)"
+            }
+            if !dialableKeys.isEmpty && dialableKeys.allSatisfy({ authFailedTargetKeys.contains($0) }) {
+                return true
+            }
+        }
+        return false
+    }
+
     private func dropConnectionLocked(_ peerConn: ActivePeerConnection, reason: String?) {
         pendingByID.removeValue(forKey: peerConn.id)
         pendingTargetKeys.remove(peerConn.targetKey)
@@ -1633,18 +2248,24 @@ public final class LinkManager: @unchecked Sendable {
 
         if activePeer?.id == peerConn.id {
             activePeer = nil
-            if isRunning && !isSleeping {
-                if authFailedTargetKeys.isEmpty {
+            syncActiveSummaryLocked()
+            if isRunning && networkActive && !isSleeping {
+                // S2-C fix: ALWAYS leave stale `.connected` state immediately when healthy connection drops!
+                if shouldPreserveAuthFailedBannerLocked() {
+                    notifyState(.authFailed("配对校验失败或设备未授权，请核对配对码与信任列表"))
+                } else {
                     notifyState(.listening)
                 }
                 let delay = backoffSteps[min(reconnectBackoffIndex, backoffSteps.count - 1)]
                 reconnectBackoffIndex = min(reconnectBackoffIndex + 1, backoffSteps.count - 1)
                 scheduleReconnectAttemptLocked(delay: delay)
+            } else if isRunning && !hasValidPairingCode {
+                notifyState(.error("缺少有效配对码（或钥匙串未解锁），网络同步已锁定"))
             } else {
                 notifyState(.idle)
             }
-        } else if isRunning && !isSleeping && activePeer == nil && pendingByID.isEmpty {
-            if authFailedTargetKeys.isEmpty {
+        } else if isRunning && networkActive && !isSleeping && activePeer == nil && pendingByID.isEmpty {
+            if !shouldPreserveAuthFailedBannerLocked() {
                 notifyState(.listening)
             }
         }
@@ -1669,22 +2290,53 @@ public final class LinkManager: @unchecked Sendable {
             active.connection.cancel()
             activePeer = nil
         }
+        syncActiveSummaryLocked()
     }
 
-    private func cleanupOrphanedTempFiles() {
+    private func readyDirectoryBytes() -> UInt64 {
         let fm = FileManager.default
-        if let parts = try? fm.contentsOfDirectory(at: rxPartDir, includingPropertiesForKeys: nil) {
-            for url in parts where url.pathExtension == "part" {
-                try? fm.removeItem(at: url)
+        guard let entries = try? fm.contentsOfDirectory(
+            at: rxReadyDir,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        var total: UInt64 = 0
+        for url in entries where url.lastPathComponent.hasPrefix("ready-") && url.pathExtension == "mlar" {
+            if let sz = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, sz > 0 {
+                total = saturatingAdd(total, UInt64(sz))
             }
         }
-        // S1-18 fix: sweep orphaned IncomingReady archives left over after crashes (>1 hour old)
-        let cutoff = Date().addingTimeInterval(-3600)
-        if let ready = try? fm.contentsOfDirectory(at: rxReadyDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
-            for url in ready {
-                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                if mtime < cutoff {
+        return total
+    }
+
+    private func cleanupOrphanedTempFiles(isColdStart: Bool) {
+        let fm = FileManager.default
+        if isColdStart {
+            guard Self.coldStartGate.claimOnce() else { return }
+            if let parts = try? fm.contentsOfDirectory(at: rxPartDir, includingPropertiesForKeys: nil) {
+                for url in parts where url.lastPathComponent.hasPrefix("rx-") && url.pathExtension == "part" {
                     try? fm.removeItem(at: url)
+                }
+            }
+            // S1-18 fix: once per process cold start, NO prior process can still be unpacking `ready-*.mlar`; reclaim immediately!
+            if let ready = try? fm.contentsOfDirectory(at: rxReadyDir, includingPropertiesForKeys: nil) {
+                for url in ready where url.lastPathComponent.hasPrefix("ready-") && url.pathExtension == "mlar" {
+                    try? fm.removeItem(at: url)
+                }
+            }
+        } else {
+            // Runtime sweep: strictly match `ready-*.mlar` and ONLY delete when mtime is reliably read and >1 hour old!
+            let cutoff = Date().addingTimeInterval(-3600)
+            if let ready = try? fm.contentsOfDirectory(at: rxReadyDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+                for url in ready where url.lastPathComponent.hasPrefix("ready-") && url.pathExtension == "mlar" {
+                    guard let mtime = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate else {
+                        continue
+                    }
+                    if mtime < cutoff {
+                        try? fm.removeItem(at: url)
+                    }
                 }
             }
         }

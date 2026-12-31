@@ -25,6 +25,12 @@ public enum MacLinkConstants {
     public static let maxInFlightChunks: Int = 4 // 2 MiB send window
     public static let maxQueuedSmallTransfers: Int = 32
     public static let maxQueuedLargeTransfers: Int = 4
+    public static let maxOutboundTotalBytes: UInt64 = 4 * 1024 * 1024 * 1024 // 4 GiB total active+queued outbound
+    public static let maxInboundMemoryBytes: UInt64 = 128 * 1024 * 1024 // 128 MiB total in-memory inbound
+    public static let maxInboundDiskBytes: UInt64 = 4 * 1024 * 1024 * 1024 + 128 * 1024 * 1024 // 4 GiB + 128 MiB disk inbound
+    public static let maxControlQueueCount: Int = 256
+    public static let maxControlQueueBytes: Int = 4 * 1024 * 1024 // 4 MiB
+    public static let outboundStallTimeoutSeconds: TimeInterval = 30.0
 }
 
 public enum MacLinkError: Error, LocalizedError, Sendable {
@@ -278,10 +284,13 @@ public struct WireFrame: Sendable {
 public struct HandshakeConfirmPayload: Codable, Sendable {
     public let peerID: String
     public let protocolVersion: UInt16
+    /// Optional upgrade-probe handshake coordination flag (S1-05): nil/false for initial connections, true for make-before-break probes.
+    public let isUpgradeProbe: Bool?
 
-    public init(peerID: String, protocolVersion: UInt16 = MacLinkConstants.protocolVersion) {
+    public init(peerID: String, protocolVersion: UInt16 = MacLinkConstants.protocolVersion, isUpgradeProbe: Bool? = nil) {
         self.peerID = peerID
         self.protocolVersion = protocolVersion
+        self.isUpgradeProbe = isUpgradeProbe
     }
 }
 

@@ -28,8 +28,11 @@ final class MacLinkProtocolTests: XCTestCase {
     func testEncryptedHandshakeAndReplayProtection() throws {
         let a = PeerIdentity(peerID: "a", deviceName: "MacA", osVersion: "15.8")
         let b = PeerIdentity(peerID: "b", deviceName: "MacB", osVersion: "27.3")
-        let (initMsg, privA) = PairingCrypto.makeClientInit(identity: a, pairingCode: "PAIR-1234")
+        XCTAssertThrowsError(try PairingCrypto.makeClientInit(identity: a, pairingCode: ""))
+        XCTAssertThrowsError(try PairingCrypto.makeClientInit(identity: a, pairingCode: "   \n"))
+        let (initMsg, privA) = try PairingCrypto.makeClientInit(identity: a, pairingCode: "PAIR-1234")
         XCTAssertThrowsError(try PairingCrypto.acceptClientInit(initMsg, serverIdentity: b, pairingCode: "BAD"))
+        XCTAssertThrowsError(try PairingCrypto.acceptClientInit(initMsg, serverIdentity: b, pairingCode: ""))
 
         let (acceptMsg, server) = try PairingCrypto.acceptClientInit(initMsg, serverIdentity: b, pairingCode: "PAIR-1234")
         let client = try PairingCrypto.finalizeClient(
@@ -83,12 +86,14 @@ final class MacLinkProtocolTests: XCTestCase {
 
     func testInterfacePriorityOrdering() {
         XCTAssertLessThan(
-            NetworkInterfaceInspector.classify(name: "bridge0"),
+            NetworkInterfaceInspector.classify(name: "bridge0", displayName: "Thunderbolt Bridge"),
             NetworkInterfaceInspector.classify(name: "en0", displayName: "Ethernet")
         )
         XCTAssertLessThan(
             NetworkInterfaceInspector.classify(name: "en0", displayName: "Ethernet"),
             NetworkInterfaceInspector.classify(name: "en1", displayName: "Wi-Fi")
         )
+        XCTAssertEqual(NetworkInterfaceInspector.classify(name: "bridge100"), .other)
+        XCTAssertEqual(NetworkInterfaceInspector.classify(name: "en0"), .other)
     }
 }
