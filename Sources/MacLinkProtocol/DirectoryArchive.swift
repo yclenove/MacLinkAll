@@ -107,10 +107,11 @@ public enum DirectoryArchive {
             }
             let attrs = try fm.attributesOfItem(atPath: fileURL.path)
             let expectedSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-            totalPayloadBytes += expectedSize
-            if totalPayloadBytes > maxPayloadBytes {
-                throw MacLinkError.archiveTooLarge(totalPayloadBytes)
+            let (nextTotal, overflow) = totalPayloadBytes.addingReportingOverflow(expectedSize)
+            guard !overflow, nextTotal <= maxPayloadBytes else {
+                throw MacLinkError.archiveTooLarge(overflow ? UInt64.max : nextTotal)
             }
+            totalPayloadBytes = nextTotal
 
             let pathBytes = Data(relPath.utf8)
             var record = Data(capacity: 15 + pathBytes.count)
@@ -321,6 +322,7 @@ public enum DirectoryArchive {
         var extractedPayloadBytes: UInt64 = 0
         var topLevelOrder: [String] = []
         var seenTop: Set<String> = []
+        var seenNormalizedPaths: Set<String> = []
         var deferredDirPermissions: [(url: URL, mode: Int)] = []
 
         for _ in 0..<entryCount {
@@ -336,13 +338,21 @@ public enum DirectoryArchive {
                 throw MacLinkError.invalidPayload("Non-UTF8 path inside archive")
             }
             let safePath = try validateRelativePath(rawPath)
+            // S0-08 fix: reject duplicate or case-colliding paths on case-insensitive APFS!
+            let normalizedPath = safePath.precomposedStringWithCanonicalMapping.lowercased()
+            guard !seenNormalizedPaths.contains(normalizedPath) else {
+                throw MacLinkError.unsafeArchivePath("Duplicate or case-colliding archive entry: \(safePath)")
+            }
+            seenNormalizedPaths.insert(normalizedPath)
 
             let lenBytes = [UInt8](try readExact(8))
             let dataLen = FrameCodec.readUInt64BE(lenBytes, offset: 0)
-            extractedPayloadBytes += dataLen
-            guard extractedPayloadBytes <= maxPayloadBytes else {
-                throw MacLinkError.archiveTooLarge(extractedPayloadBytes)
+            // S0-07 fix: overflow-safe UInt64 accumulation!
+            let (nextExtracted, overflow) = extractedPayloadBytes.addingReportingOverflow(dataLen)
+            guard !overflow, nextExtracted <= maxPayloadBytes else {
+                throw MacLinkError.archiveTooLarge(overflow ? UInt64.max : nextExtracted)
             }
+            extractedPayloadBytes = nextExtracted
 
             let targetURL = canonicalStaging.appendingPathComponent(safePath).standardizedFileURL
             guard targetURL.path.hasPrefix(canonicalStaging.path + "/") else {
@@ -473,16 +483,17 @@ public enum DirectoryArchive {
 
     private static func uniqueTopName(_ name: String, used: inout Set<String>) -> String {
         let base = name.isEmpty ? "item" : name
-        if !used.contains(base) {
-            used.insert(base)
+        let normBase = base.precomposedStringWithCanonicalMapping.lowercased()
+        if !used.contains(normBase) {
+            used.insert(normBase)
             return base
         }
         var suffix = 2
-        while used.contains("\(base)-\(suffix)") {
+        while used.contains("\(normBase)-\(suffix)") {
             suffix += 1
         }
         let unique = "\(base)-\(suffix)"
-        used.insert(unique)
+        used.insert("\(normBase)-\(suffix)")
         return unique
     }
 }

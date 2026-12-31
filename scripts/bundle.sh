@@ -14,8 +14,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="MacLinkAll"
 BUNDLE_ID="dev.maclinkall.app"
-VERSION="0.1.1"
-BUILD_NUM="2"
+VERSION="0.1.2"
+BUILD_NUM="3"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 FINAL_APP="$DIST_DIR/$APP_NAME.app"
 
@@ -202,9 +202,18 @@ if [[ "$NO_SIGN" -eq 0 ]]; then
   codesign -dv "$APP_BUNDLE" 2>&1 | grep -E "Authority|Identifier|Signature" || true
 fi
 
-# Atomic swap: never destroy previous working .app until new build + sign + verify succeeded!
-rm -rf "$FINAL_APP"
-mv "$APP_BUNDLE" "$FINAL_APP"
+# S1-14 fix: safe backup-then-swap rollback so previous working .app is never lost on mv failure!
+BACKUP_APP="$STAGE_TMP/prev-$APP_NAME.app"
+if [[ -d "$FINAL_APP" ]]; then
+  mv "$FINAL_APP" "$BACKUP_APP"
+fi
+if ! mv "$APP_BUNDLE" "$FINAL_APP"; then
+  if [[ -d "$BACKUP_APP" ]]; then
+    mv "$BACKUP_APP" "$FINAL_APP" || true
+  fi
+  echo "[bundle] ERROR: Failed to replace $FINAL_APP (restored previous bundle)." >&2
+  exit 1
+fi
 
 echo "[bundle] Done: $FINAL_APP ($(du -sh "$FINAL_APP" | awk '{print $1}'))"
 file "$FINAL_APP/Contents/MacOS/$APP_NAME"

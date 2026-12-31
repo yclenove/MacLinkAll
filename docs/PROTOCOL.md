@@ -1,6 +1,6 @@
-# MacLinkProtocol v1 Specification
+# MacLinkProtocol v2 Specification
 
-> Status: v1.1 (Phase 1 streaming + rich text + handshake confirm + Phase 2 control slot reserved)  
+> Status: v2.0 (Phase 1 streaming + rich text + mandatory encrypted `handshakeConfirm` + Phase 2 control slot reserved)  
 > Transport: TCP over `Network.framework` (`bridge*` > wired Ethernet > Wi-Fi > virtual LAN)  
 > Language-agnostic: Designed so macOS (Swift) and optional future companions (Rust/Go/C#) interoperate cleanly without FFI coupling.
 
@@ -22,7 +22,7 @@ Every message over a TCP stream is a length-prefixed frame:
 1. Both sides hold a user-configured **Pairing Code** (`pairingCode: UTF-8 string`, stored in macOS Keychain).
    - Derive `pairingKey = SHA256("MacLinkAll-v1-Pairing:" || pairingCode)`.
 2. **Client -> Server `handshakeInit` (`0x01`, cleartext)**:
-   - `protocolVersion` (`UInt16 = 1`, strictly checked by both peers)
+   - `protocolVersion` (`UInt16 = 2`, strictly checked by both peers)
    - `peerID`, `deviceName`, `osVersion`
    - `ephemeralPublicKey` (32-byte X25519 public key) + `clientNonce` (16 random bytes)
    - `authTag = HMAC-SHA256(key: pairingKey, data: "C2S:" || ephemeralPublicKey || clientNonce || peerID)`

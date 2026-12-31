@@ -457,6 +457,25 @@ struct MenuPopoverView: View {
                         ))
                         .font(.caption)
 
+                        HStack {
+                            Text("文件树上限")
+                                .font(.caption)
+                            Spacer()
+                            Picker("", selection: Binding(
+                                get: { controller.settings.clipboard.maxArchiveMB },
+                                set: {
+                                    controller.settings.clipboard.maxArchiveMB = $0
+                                    controller.saveAndApplySettings()
+                                }
+                            )) {
+                                Text("512 MB").tag(512)
+                                Text("1 GB").tag(1024)
+                                Text("2 GB（推荐）").tag(2048)
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: 140)
+                        }
+
                         Toggle("登录 macOS 时自动启动", isOn: Binding(
                             get: { controller.launchAtLogin },
                             set: { controller.setLaunchAtLogin($0) }
@@ -528,7 +547,7 @@ struct MenuPopoverView: View {
 
     private var statusColor: Color {
         switch controller.connectionState {
-        case .connected(_, _, let tier, _):
+        case .connected(_, _, _, let tier, _):
             return (tier == .thunderbolt || tier == .wiredEthernet) ? .green : .blue
         case .connecting:
             return .orange
@@ -547,7 +566,7 @@ struct MenuPopoverView: View {
             return "等待对端 Mac 连接…"
         case .connecting(let target):
             return "正在连接 \(target)…"
-        case .connected(let peerName, let iface, let tier, let rtt):
+        case .connected(_, let peerName, let iface, let tier, let rtt):
             let rttText = rtt.map { String(format: "%.1fms", $0) } ?? "已连接"
             return "\(peerName) · \(tier.chineseLabel) \(iface) · \(rttText)"
         case .authFailed(let msg):

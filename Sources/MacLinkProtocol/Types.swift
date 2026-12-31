@@ -5,7 +5,7 @@
 import Foundation
 
 public enum MacLinkConstants {
-    public static let protocolVersion: UInt16 = 1
+    public static let protocolVersion: UInt16 = 2
     public static let frameMagic: [UInt8] = [0x4D, 0x4C, 0x41, 0x31] // "MLA1"
     public static let archiveMagic: [UInt8] = [0x4D, 0x4C, 0x41, 0x52, 0x31] // "MLAR1"
     public static let richTextMagic: [UInt8] = [0x4D, 0x4C, 0x52, 0x54, 0x31] // "MLRT1"
@@ -23,6 +23,8 @@ public enum MacLinkConstants {
     public static let maxArchivePathLength: Int = 1024
     public static let maxArchiveDirectoryDepth: Int = 64
     public static let maxInFlightChunks: Int = 4 // 2 MiB send window
+    public static let maxQueuedSmallTransfers: Int = 32
+    public static let maxQueuedLargeTransfers: Int = 4
 }
 
 public enum MacLinkError: Error, LocalizedError, Sendable {

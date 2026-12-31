@@ -69,9 +69,16 @@ public enum HistoryStorage: Equatable, Hashable, Sendable {
 
     public var isReplayable: Bool {
         switch self {
-        case .inline(let d): return !d.isEmpty
-        case .cachedFile(let url): return FileManager.default.fileExists(atPath: url.path)
-        case .unavailable: return false
+        case .inline(let d):
+            return !d.isEmpty
+        case .cachedFile(let url):
+            guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let size = (attrs[.size] as? NSNumber)?.intValue else {
+                return false
+            }
+            return size > 0
+        case .unavailable:
+            return false
         }
     }
 }
@@ -128,6 +135,7 @@ public struct OutboundClipboardPayload: Sendable {
 
 @MainActor
 public final class ClipboardEngine {
+    public static let localOnlyMarkerType = NSPasteboard.PasteboardType("dev.maclinkall.local-only")
     public static let concealedTypes: Set<String> = [
         "org.nspasteboard.ConcealedType",
         "org.nspasteboard.TransientType",
@@ -136,7 +144,6 @@ public final class ClipboardEngine {
         "com.bitwarden.desktop",
     ]
 
-    /// Maximum single item stored inline in memory history (2 MiB) & total inline memory budget (8 MiB).
     private nonisolated static let maxInlineHistoryItemBytes = 2 * 1024 * 1024
     private nonisolated static let maxTotalInlineHistoryBytes = 8 * 1024 * 1024
 
@@ -152,12 +159,15 @@ public final class ClipboardEngine {
     public var onOutboundReady: ((OutboundClipboardPayload) -> Void)?
     public var onHistoryChanged: (([ClipboardHistoryItem]) -> Void)?
     public var onStatusNotice: ((String) -> Void)?
+    public var onPauseRequestedCancel: (() -> Void)?
 
     private let localPeerID: String
     private let loopGuard: LoopGuard
     private var pollTimer: Timer?
     private var debounceTask: Task<Void, Never>?
     private var captureRevision: UInt64 = 0
+    /// Monotonic revision guarding ALL async commits (local replay & remote image/file unpack) against overwriting newer clipboard content!
+    private var commitRevision: UInt64 = 0
     private var activeProtectedCacheURL: URL?
     private let workQueue = DispatchQueue(label: "com.maclinkall.clipboard.work", qos: .userInitiated)
 
@@ -194,6 +204,7 @@ public final class ClipboardEngine {
 
     public func stop() {
         captureRevision &+= 1
+        commitRevision &+= 1
         pollTimer?.invalidate()
         pollTimer = nil
         debounceTask?.cancel()
@@ -202,23 +213,45 @@ public final class ClipboardEngine {
 
     public func handleSystemWillSleep() {
         captureRevision &+= 1
+        commitRevision &+= 1
         debounceTask?.cancel()
         debounceTask = nil
     }
 
     public func handleSystemDidWake() {
         captureRevision &+= 1
+        commitRevision &+= 1
         loopGuard.resetBaseline(changeCount: NSPasteboard.general.changeCount)
     }
 
     private func handleSyncToggle(enabled: Bool) {
         captureRevision &+= 1
+        commitRevision &+= 1
         debounceTask?.cancel()
         debounceTask = nil
-        if enabled {
-            // Reset baseline so anything copied while paused is NOT retroactively broadcast!
+        if !enabled {
+            onPauseRequestedCancel?()
+        } else {
             loopGuard.resetBaseline(changeCount: NSPasteboard.general.changeCount)
         }
+    }
+
+    /// S0-05 fix: Writes a local-only secret (such as pairing code) to NSPasteboard WITHOUT ever being captured,
+    /// stored in history, or synced to any remote peer!
+    public func writeLocalOnlySecret(_ text: String) {
+        let pb = NSPasteboard.general
+        let sha = PairingCrypto.sha256Hex(Data(text.utf8))
+        captureRevision &+= 1
+        commitRevision &+= 1
+        loopGuard.beginRemoteWrite(contentHash: sha)
+        pb.prepareForNewContents(with: .currentHostOnly)
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setData(Data(), forType: Self.localOnlyMarkerType)
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        pb.writeObjects([item])
+        loopGuard.endRemoteWrite(resultingChangeCount: pb.changeCount)
     }
 
     public func clearHistory() {
@@ -238,7 +271,7 @@ public final class ClipboardEngine {
         let pb = NSPasteboard.general
         let types = pb.types ?? []
         if types.isEmpty {
-            return .readable("剪贴板当前为空（应用读取通路正常）")
+            return .unknown
         }
         if let str = pb.string(forType: .string), !str.isEmpty {
             return .readable("剪贴板读取正常（已识别文本）")
@@ -246,22 +279,32 @@ public final class ClipboardEngine {
         if pb.data(forType: .png) != nil || pb.data(forType: .tiff) != nil || pb.propertyList(forType: .fileURL) != nil {
             return .readable("剪贴板读取正常（已识别图片/文件）")
         }
-        return .restricted("读取返回空内容：如系统弹出了粘贴授权，请在「系统设置 → 隐私与安全性」设为始终允许")
+        return .restricted("剪贴板存在类型声明但读取返回空：请在「系统设置 → 隐私与安全性」将本应用「从其他 App 粘贴」设为始终允许")
     }
 
-    /// Re-copies a valid history entry locally and broadcasts it cleanly (respects pause & concealed flags!).
+    /// S0-04 + S0-03 fix: validates cached payloads are non-empty & structurally valid BEFORE touching pasteboard,
+    /// honors pause state, and preserves concealed flag!
     public func replayHistoryItem(_ item: ClipboardHistoryItem) {
         guard item.canReplay else {
-            onStatusNotice?("该条历史缓存已释放，无法回放")
+            markHistoryUnavailable(id: item.id)
+            onStatusNotice?("该条历史缓存已释放或失效，无法回放")
             return
         }
         let shouldBroadcast = settings.syncEnabled && (!item.isConcealed || settings.syncConcealedPasswords)
         let peerID = localPeerID
+        commitRevision &+= 1
+        let expectedCommitRev = commitRevision
 
         switch item.storage {
         case .inline(let data):
             guard !data.isEmpty else {
+                markHistoryUnavailable(id: item.id)
                 onStatusNotice?("该条历史无可用载荷")
+                return
+            }
+            if item.kind == .image && ImageTranscoder.inspectMetadata(data) == nil {
+                markHistoryUnavailable(id: item.id)
+                onStatusNotice?("该条图片历史已损坏，已跳过回放")
                 return
             }
             let offer = ClipOfferPayload(
@@ -275,7 +318,7 @@ public final class ClipboardEngine {
                 mimeHint: mimeHint(for: item.kind),
                 summary: item.summary
             )
-            commitInlineToLocalPasteboard(offer: offer, data: data, recordHistory: false)
+            commitInlineToLocalPasteboard(offer: offer, data: data, recordHistory: false, expectedCommitRev: expectedCommitRev)
             if shouldBroadcast {
                 onOutboundReady?(OutboundClipboardPayload(offer: offer, source: .inline(data)))
             } else {
@@ -283,30 +326,40 @@ public final class ClipboardEngine {
             }
 
         case .cachedFile(let fileURL):
-            guard FileManager.default.fileExists(atPath: fileURL.path) else {
-                onStatusNotice?("缓存文件已过期，无法回放")
-                return
-            }
             workQueue.async { [weak self] in
                 guard let self else { return }
-                if item.kind == .image, let imgData = try? Data(contentsOf: fileURL) {
-                    let sha = PairingCrypto.sha256Hex(imgData)
-                    let offer = ClipOfferPayload(
-                        transferID: UUID(),
-                        originPeerID: peerID,
-                        kind: .image,
-                        sha256: sha,
-                        totalBytes: UInt64(imgData.count),
-                        chunkCount: self.chunkCount(for: UInt64(imgData.count)),
-                        isConcealed: item.isConcealed,
-                        mimeHint: "image/png",
-                        summary: item.summary
-                    )
+                guard let imgData = try? Data(contentsOf: fileURL),
+                      !imgData.isEmpty,
+                      ImageTranscoder.inspectMetadata(imgData) != nil else {
                     Task { @MainActor [weak self] in
-                        self?.commitImageToLocalPasteboardAsync(offer: offer, pngData: imgData, recordHistory: false)
-                        if shouldBroadcast {
-                            self?.onOutboundReady?(OutboundClipboardPayload(offer: offer, source: .inline(imgData)))
-                        }
+                        self?.markHistoryUnavailable(id: item.id)
+                        self?.onStatusNotice?("缓存图片已失效或损坏，无法回放")
+                    }
+                    return
+                }
+                let sha = PairingCrypto.sha256Hex(imgData)
+                let offer = ClipOfferPayload(
+                    transferID: UUID(),
+                    originPeerID: peerID,
+                    kind: .image,
+                    sha256: sha,
+                    totalBytes: UInt64(imgData.count),
+                    chunkCount: self.chunkCount(for: UInt64(imgData.count)),
+                    isConcealed: item.isConcealed,
+                    mimeHint: "image/png",
+                    summary: item.summary
+                )
+                Task { @MainActor [weak self] in
+                    guard let self, expectedCommitRev == self.commitRevision else { return }
+                    let liveShouldBroadcast = self.settings.syncEnabled && (!item.isConcealed || self.settings.syncConcealedPasswords)
+                    self.commitImageToLocalPasteboardAsync(
+                        offer: offer,
+                        pngData: imgData,
+                        recordHistory: false,
+                        expectedCommitRev: expectedCommitRev
+                    ) { [weak self] committed in
+                        guard committed, liveShouldBroadcast else { return }
+                        self?.onOutboundReady?(OutboundClipboardPayload(offer: offer, source: .inline(imgData)))
                     }
                 }
             }
@@ -329,6 +382,7 @@ public final class ClipboardEngine {
         }
         let data = Data(text.utf8)
         let sha = PairingCrypto.sha256Hex(data)
+        commitRevision &+= 1
         loopGuard.beginRemoteWrite(contentHash: sha)
         pb.prepareForNewContents(with: .currentHostOnly)
         let item = NSPasteboardItem()
@@ -342,15 +396,14 @@ public final class ClipboardEngine {
         return true
     }
 
-    /// Applies an incoming remote clipboard transfer with strict password policy, disk-backed streaming unpack,
-    /// and off-MainActor image transcoding.
+    /// Applies an incoming remote clipboard transfer with strict password policy, revision ordering (S1-08),
+    /// pixel budget (S1-09), and off-MainActor disk unpack.
     public func applyRemoteTransfer(offer: ClipOfferPayload, hlc: HLCStamp, payload: TransferSource) {
         guard settings.syncEnabled else {
             cleanupIfTempFile(payload)
             return
         }
-        // S0-03 fix: enforce concealed password gate on RECEIVING side too!
-        if offer.isConcealed && !settings.syncConcealedPasswords {
+        if offer.isConcealed && (!settings.syncConcealedPasswords || offer.kind == .files) {
             cleanupIfTempFile(payload)
             return
         }
@@ -364,16 +417,18 @@ public final class ClipboardEngine {
             return
         }
 
+        commitRevision &+= 1
+        let expectedCommitRev = commitRevision
+
         switch offer.kind {
         case .text, .richText:
             if case .inline(let data) = payload {
-                commitInlineToLocalPasteboard(offer: offer, data: data, recordHistory: true)
+                commitInlineToLocalPasteboard(offer: offer, data: data, recordHistory: true, expectedCommitRev: expectedCommitRev)
             } else {
                 cleanupIfTempFile(payload)
             }
 
         case .image:
-            // Load image bytes off-MainActor if disk-staged, prepare PNG/TIFF/thumb off-MainActor!
             workQueue.async { [weak self] in
                 guard let self else {
                     Self.cleanupIfTempFileStatic(payload)
@@ -387,15 +442,37 @@ public final class ClipboardEngine {
                     rawBytes = try? Data(contentsOf: url)
                     if cleanup { try? FileManager.default.removeItem(at: url) }
                 }
-                guard let rawImg = rawBytes else { return }
-                let pngBytes = ImageTranscoder.isPNG(rawImg) ? rawImg : (ImageTranscoder.transcodeToPNG(rawImg) ?? rawImg)
+                guard let rawImg = rawBytes, !rawImg.isEmpty else { return }
+
+                // S1-09 fix: enforce pixel budget BEFORE decoding TIFF on receive side too!
+                guard let meta = ImageTranscoder.inspectMetadata(rawImg) else { return }
+                let pngBytes: Data
+                if ImageTranscoder.isPNG(rawImg) {
+                    pngBytes = rawImg
+                } else {
+                    guard meta.pixelCount <= ImageTranscoder.maxTIFFTranscodePixels,
+                          let converted = ImageTranscoder.transcodeToPNG(rawImg) else {
+                        Task { @MainActor [weak self] in
+                            self?.onStatusNotice?("接收图片超过安全像素上限，已跳过")
+                        }
+                        return
+                    }
+                    pngBytes = converted
+                }
+
                 Task { @MainActor [weak self] in
-                    self?.commitImageToLocalPasteboardAsync(offer: offer, pngData: pngBytes, recordHistory: true)
+                    guard let self, self.settings.syncEnabled, expectedCommitRev == self.commitRevision else { return }
+                    self.commitImageToLocalPasteboardAsync(
+                        offer: offer,
+                        pngData: pngBytes,
+                        recordHistory: true,
+                        expectedCommitRev: expectedCommitRev,
+                        onDone: nil
+                    )
                 }
             }
 
         case .files:
-            // S0-01 fix: unpack archive on background workQueue directly from disk staging file!
             let fDir = filesCacheDir
             let maxBytes = UInt64(settings.maxArchiveMB) * 1024 * 1024
             workQueue.async { [weak self] in
@@ -415,7 +492,8 @@ public final class ClipboardEngine {
                     )
                     Self.pruneDirectory(fDir, maxItems: 16, protectingPath: destDir.standardizedFileURL.path)
                     Task { @MainActor [weak self] in
-                        guard let self, self.settings.syncEnabled else { return }
+                        // S1-08 fix: do NOT overwrite a newer local/remote clipboard copy if revision moved on!
+                        guard let self, self.settings.syncEnabled, expectedCommitRev == self.commitRevision else { return }
                         let pb = NSPasteboard.general
                         self.loopGuard.beginRemoteWrite(contentHash: offer.sha256)
                         pb.prepareForNewContents(with: .currentHostOnly)
@@ -449,31 +527,34 @@ public final class ClipboardEngine {
         guard loopGuard.shouldInspectLocalChange(changeCount: currentCount) else { return }
 
         captureRevision &+= 1
+        commitRevision &+= 1
         let rev = captureRevision
         let observedCount = currentCount
 
-        // 130ms debounce merges WeChat 4.x double changeCount burst on macOS 27.3+
         debounceTask?.cancel()
         debounceTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 130_000_000)
             guard !Task.isCancelled else { return }
-            self?.inspectAndBroadcastPasteboard(expectedRevision: rev, initialChangeCount: observedCount)
+            self?.inspectAndBroadcastPasteboard(expectedRevision: rev, initialChangeCount: observedCount, retryAttempt: 0)
         }
     }
 
-    private func inspectAndBroadcastPasteboard(expectedRevision: UInt64, initialChangeCount: Int) {
+    private func inspectAndBroadcastPasteboard(expectedRevision: UInt64, initialChangeCount: Int, retryAttempt: Int) {
         guard settings.syncEnabled, expectedRevision == captureRevision else { return }
         let pb = NSPasteboard.general
         let currentCount = pb.changeCount
-        // If pasteboard changed again during debounce window, wait for the newest snapshot
         if currentCount != initialChangeCount {
-            // Re-seed and capture newest state right away
             _ = loopGuard.shouldInspectLocalChange(changeCount: currentCount)
         }
 
         let items = pb.pasteboardItems ?? []
         let allTypes = Set(items.flatMap { $0.types.map(\.rawValue) })
         guard !allTypes.isEmpty else { return }
+
+        // S0-05 fix: strictly ignore local-only secret writes (e.g. pairing code copy)
+        if allTypes.contains(Self.localOnlyMarkerType.rawValue) {
+            return
+        }
 
         let isConcealed = !allTypes.isDisjoint(with: Self.concealedTypes)
         if isConcealed && !settings.syncConcealedPasswords {
@@ -483,43 +564,63 @@ public final class ClipboardEngine {
         let currentSettings = settings
         let peerID = localPeerID
 
-        // Per-item classification (fixes S1-10: no blind cross-item mixing & preserves Finder original files!)
+        // S1-10 + S1-09 fix: inspect primary item coherently & read ONLY PNG first (read TIFF only if PNG absent!)
         let fileURLs = extractResolvedFileURLs(from: items)
-        let firstImageItem = items.first { $0.data(forType: .png) != nil || $0.data(forType: .tiff) != nil }
-        let pngData = firstImageItem?.data(forType: .png)
-        let tiffData = firstImageItem?.data(forType: .tiff)
-        let hasImageBitmap = (pngData != nil || tiffData != nil)
+        let primaryImageItem = items.first { $0.types.contains(.png) || $0.types.contains(.tiff) }
+        var imagePayload: (data: Data, isPNG: Bool)? = nil
+        if let imgItem = primaryImageItem {
+            if imgItem.types.contains(.png), let d = imgItem.data(forType: .png), !d.isEmpty {
+                imagePayload = (d, true)
+            } else if imgItem.types.contains(.tiff), let d = imgItem.data(forType: .tiff), !d.isEmpty {
+                imagePayload = (d, ImageTranscoder.isPNG(d))
+            } else if retryAttempt == 0 {
+                // S1-10 fix: delayed data provider (WeChat / Preview) returned nil transiently; retry once after 60ms
+                debounceTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    guard !Task.isCancelled else { return }
+                    self?.inspectAndBroadcastPasteboard(expectedRevision: expectedRevision, initialChangeCount: currentCount, retryAttempt: 1)
+                }
+                return
+            }
+        }
 
-        // Distinguish WeChat/QQ hybrid screenshot vs Finder copying an original image file (e.g. animated GIF/HEIC/PNG)
+        // Determine if this item is a WeChat/QQ hybrid screenshot (image + sandbox file URL on SAME item) vs Finder file copy
+        let primaryItemFileURL: URL? = primaryImageItem
+            .flatMap { $0.string(forType: .fileURL) }
+            .flatMap { URL(string: $0) }
+            .map { ($0 as NSURL).filePathURL ?? $0 }
+
         let isFinderNativeFileCopy = !fileURLs.isEmpty && isLikelyFinderFileCopy(items: items, fileURLs: fileURLs)
-        let isWeChatHybridImage = hasImageBitmap && fileURLs.count == 1 && !isFinderNativeFileCopy && isImageFileURL(fileURLs[0])
+        let isWeChatHybridImage = (imagePayload != nil)
+            && (fileURLs.count == 1)
+            && (primaryItemFileURL != nil)
+            && !isFinderNativeFileCopy
+            && isImageFileURL(fileURLs[0])
 
         // Priority 1: Pure Image OR WeChat/QQ hybrid screenshot
-        if hasImageBitmap && (fileURLs.isEmpty || isWeChatHybridImage) {
-            guard let rawImg = pngData ?? tiffData else { return }
-            let rawIsPNG = (pngData != nil) || ImageTranscoder.isPNG(rawImg)
+        if let img = imagePayload, (fileURLs.isEmpty || isWeChatHybridImage) {
             let imgDir = imageCacheDir
-
             workQueue.async { [weak self] in
                 guard let self else { return }
                 let maxBytes = currentSettings.maxImageMB * 1024 * 1024
+                guard let meta = ImageTranscoder.inspectMetadata(img.data) else { return }
                 let outboundBytes: Data
                 let mime: String
 
-                if rawIsPNG {
-                    outboundBytes = rawImg
+                if img.isPNG {
+                    outboundBytes = img.data
                     mime = "image/png"
                 } else if currentSettings.transcodeLargeTiffToPNG {
-                    if let meta = ImageTranscoder.inspectMetadata(rawImg), meta.pixelCount > ImageTranscoder.maxTIFFTranscodePixels {
+                    guard meta.pixelCount <= ImageTranscoder.maxTIFFTranscodePixels else {
                         Task { @MainActor [weak self] in
                             self?.onStatusNotice?("图片像素超过安全解码上限（\(meta.width)×\(meta.height)），已跳过")
                         }
                         return
                     }
-                    outboundBytes = ImageTranscoder.transcodeToPNG(rawImg) ?? rawImg
+                    outboundBytes = ImageTranscoder.transcodeToPNG(img.data) ?? img.data
                     mime = ImageTranscoder.isPNG(outboundBytes) ? "image/png" : "image/tiff"
                 } else {
-                    outboundBytes = rawImg
+                    outboundBytes = img.data
                     mime = "image/tiff"
                 }
 
@@ -547,7 +648,6 @@ public final class ClipboardEngine {
                     summary: summary
                 )
 
-                // Store large non-concealed images on disk cache for safe replay instead of dropping to empty Data!
                 var storage: HistoryStorage = .unavailable
                 if !isConcealed {
                     if outboundBytes.count <= Self.maxInlineHistoryItemBytes {
@@ -557,6 +657,8 @@ public final class ClipboardEngine {
                         try? FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
                         if (try? outboundBytes.write(to: cachedURL, options: .atomic)) != nil {
                             storage = .cachedFile(cachedURL)
+                            // S1-20 fix: prune local image cache so disk usage stays bounded!
+                            Self.pruneDirectory(imgDir, maxItems: 35, protectingPath: cachedURL.standardizedFileURL.path)
                         }
                     }
                 }
@@ -570,8 +672,12 @@ public final class ClipboardEngine {
             return
         }
 
-        // Priority 2: Files & Nested Folders (streamed straight to disk archive, zero RAM spike!)
+        // Priority 2: Files & Nested Folders (S0-03 fix: NEVER pack concealed files to disk!)
         if !fileURLs.isEmpty {
+            if isConcealed {
+                onStatusNotice?("已跳过敏感标记文件（遵循隐私零落盘策略）")
+                return
+            }
             let outDir = stagingArchiveDir
             let maxPayloadBytes = UInt64(currentSettings.maxArchiveMB) * 1024 * 1024
             let transferID = UUID()
@@ -599,7 +705,7 @@ public final class ClipboardEngine {
                         sha256: artifact.sha256,
                         totalBytes: artifact.archiveByteCount,
                         chunkCount: self.chunkCount(for: artifact.archiveByteCount),
-                        isConcealed: isConcealed,
+                        isConcealed: false,
                         mimeHint: "application/x-maclink-archive",
                         summary: "文件：\(label)",
                         filename: artifact.topLevelNames.first
@@ -675,7 +781,13 @@ public final class ClipboardEngine {
 
     // MARK: - Remote Commit -> Local NSPasteboard
 
-    private func commitInlineToLocalPasteboard(offer: ClipOfferPayload, data: Data, recordHistory shouldRecord: Bool) {
+    private func commitInlineToLocalPasteboard(
+        offer: ClipOfferPayload,
+        data: Data,
+        recordHistory shouldRecord: Bool,
+        expectedCommitRev: UInt64
+    ) {
+        guard expectedCommitRev == commitRevision else { return }
         let pb = NSPasteboard.general
         loopGuard.beginRemoteWrite(contentHash: offer.sha256)
 
@@ -707,7 +819,13 @@ public final class ClipboardEngine {
 
         case .image:
             loopGuard.endRemoteWrite(resultingChangeCount: pb.changeCount)
-            commitImageToLocalPasteboardAsync(offer: offer, pngData: data, recordHistory: shouldRecord)
+            commitImageToLocalPasteboardAsync(
+                offer: offer,
+                pngData: data,
+                recordHistory: shouldRecord,
+                expectedCommitRev: expectedCommitRev,
+                onDone: nil
+            )
             return
 
         case .files:
@@ -721,8 +839,13 @@ public final class ClipboardEngine {
         }
     }
 
-    /// Performs TIFF transcoding, disk cache writing, and thumbnail generation OFF MainActor before committing!
-    private func commitImageToLocalPasteboardAsync(offer: ClipOfferPayload, pngData: Data, recordHistory shouldRecord: Bool) {
+    private func commitImageToLocalPasteboardAsync(
+        offer: ClipOfferPayload,
+        pngData: Data,
+        recordHistory shouldRecord: Bool,
+        expectedCommitRev: UInt64,
+        onDone: (@MainActor @Sendable (Bool) -> Void)?
+    ) {
         let dualWrite = settings.wechatDualWriteEnabled && !offer.isConcealed
         let imgDir = imageCacheDir
         let isConcealed = offer.isConcealed
@@ -748,6 +871,12 @@ public final class ClipboardEngine {
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                // S1-08 + S0-03 fix: abort stale async commit if newer clipboard event or pause happened!
+                guard expectedCommitRev == self.commitRevision else {
+                    if let url = cachedFileURL { try? FileManager.default.removeItem(at: url) }
+                    onDone?(false)
+                    return
+                }
                 let pb = NSPasteboard.general
                 self.loopGuard.beginRemoteWrite(contentHash: offer.sha256)
                 pb.prepareForNewContents(with: .currentHostOnly)
@@ -783,6 +912,7 @@ public final class ClipboardEngine {
                         self.recordHistory(offer: offer, byteCount: pngData.count, storage: storage, thumbnailPNG: thumb, fromRemote: true)
                     }
                 }
+                onDone?(wrote)
             }
         }
     }
@@ -813,13 +943,37 @@ public final class ClipboardEngine {
         history.removeAll { $0.sha256 == offer.sha256 }
         history.insert(entry, at: 0)
         if history.count > settings.historyLimit {
+            let evicted = history.suffix(history.count - settings.historyLimit)
+            let protectedPath = activeProtectedCacheURL?.standardizedFileURL.path
+            for ev in evicted {
+                if case .cachedFile(let url) = ev.storage, url.standardizedFileURL.path != protectedPath {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
             history.removeLast(history.count - settings.historyLimit)
         }
         enforceInlineHistoryMemoryBudget()
         onHistoryChanged?(history)
     }
 
-    /// Ensures total inline payloads retained across history never exceed 8 MiB!
+    private func markHistoryUnavailable(id: UUID) {
+        guard let idx = history.firstIndex(where: { $0.id == id }) else { return }
+        let old = history[idx]
+        history[idx] = ClipboardHistoryItem(
+            id: old.id,
+            kind: old.kind,
+            summary: old.summary,
+            byteCount: old.byteCount,
+            timestamp: old.timestamp,
+            fromRemote: old.fromRemote,
+            isConcealed: old.isConcealed,
+            storage: .unavailable,
+            thumbnailPNG: old.thumbnailPNG,
+            sha256: old.sha256
+        )
+        onHistoryChanged?(history)
+    }
+
     private func enforceInlineHistoryMemoryBudget() {
         var used = 0
         for i in history.indices {
@@ -861,23 +1015,18 @@ public final class ClipboardEngine {
         return urls
     }
 
-    /// Distinguishes Finder copying an original media file (GIF/HEIC/PNG/JPG) from WeChat/QQ sandbox screenshots.
     private func isLikelyFinderFileCopy(items: [NSPasteboardItem], fileURLs: [URL]) -> Bool {
         guard let firstURL = fileURLs.first else { return false }
         let pathLower = firstURL.path.lowercased()
-        // WeChat / QQ sandbox or temp screenshot paths should be treated as hybrid images, not Finder files
         if pathLower.contains("com.tencent.xinwechat")
             || pathLower.contains("com.tencent.qq")
             || pathLower.contains("/containers/com.tencent.")
             || pathLower.contains("/caches/maclinkall/") {
             return false
         }
-        // Multiple files or non-image files or GIF/HEIC originals copied from Finder stay as real files
         if fileURLs.count > 1 { return true }
         let ext = firstURL.pathExtension.lowercased()
         if ext == "gif" || ext == "heic" || ext == "svg" || ext == "webp" { return true }
-
-        // Finder adds `com.apple.finder.node` or only attaches small icon TIFFs (<= 512px) alongside file-url
         let itemTypes = Set(items.flatMap { $0.types.map(\.rawValue) })
         if itemTypes.contains("com.apple.finder.node") || itemTypes.contains("NSFilenamesPboardType") {
             return true

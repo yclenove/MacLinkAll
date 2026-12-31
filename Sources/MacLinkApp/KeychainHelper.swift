@@ -5,11 +5,17 @@
 import Foundation
 import Security
 
+enum KeychainReadResult {
+    case found(String)
+    case notFound
+    case failed(OSStatus)
+}
+
 enum KeychainHelper {
     private static let service = "dev.maclinkall.pairing"
     private static let account = "default-pairing-code"
 
-    static func loadPairingCode() -> String? {
+    static func loadPairingCode() -> KeychainReadResult {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -19,14 +25,18 @@ enum KeychainHelper {
         ]
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else {
-            return nil
+        if status == errSecItemNotFound {
+            return .notFound
         }
-        return String(data: data, encoding: .utf8)
+        guard status == errSecSuccess,
+              let data = result as? Data,
+              let str = String(data: data, encoding: .utf8) else {
+            return .failed(status)
+        }
+        return .found(str)
     }
 
-    @discardableResult
-    static func savePairingCode(_ code: String) -> Bool {
+    static func savePairingCode(_ code: String) -> OSStatus {
         let data = Data(code.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -39,10 +49,10 @@ enum KeychainHelper {
         ]
         let updateStatus = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
         if updateStatus == errSecSuccess {
-            return true
+            return errSecSuccess
         }
         var addQuery = query
         for (k, v) in attrs { addQuery[k] = v }
-        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        return SecItemAdd(addQuery as CFDictionary, nil)
     }
 }

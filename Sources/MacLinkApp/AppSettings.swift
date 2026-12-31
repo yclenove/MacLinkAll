@@ -14,12 +14,14 @@ struct AppSettings: Codable, Equatable {
     var clipboard: ClipboardSettings
     var bleKeepaliveEnabled: Bool
     var bleIntervalSeconds: Double
+    /// Persistent map of previously paired peerID -> deviceName
+    var trustedPeers: [String: String]
 
-    static let currentSchemaVersion = 2
+    static let currentSchemaVersion = 3
     private static let storageKey = "dev.maclinkall.settings.v1"
 
     enum CodingKeys: String, CodingKey {
-        case schemaVersion, localPeerID, link, clipboard, bleKeepaliveEnabled, bleIntervalSeconds
+        case schemaVersion, localPeerID, link, clipboard, bleKeepaliveEnabled, bleIntervalSeconds, trustedPeers
     }
 
     init(
@@ -28,7 +30,8 @@ struct AppSettings: Codable, Equatable {
         link: LinkConfig,
         clipboard: ClipboardSettings,
         bleKeepaliveEnabled: Bool,
-        bleIntervalSeconds: Double
+        bleIntervalSeconds: Double,
+        trustedPeers: [String: String] = [:]
     ) {
         self.schemaVersion = schemaVersion
         self.localPeerID = localPeerID
@@ -36,17 +39,24 @@ struct AppSettings: Codable, Equatable {
         self.clipboard = clipboard
         self.bleKeepaliveEnabled = bleKeepaliveEnabled
         self.bleIntervalSeconds = bleIntervalSeconds
+        self.trustedPeers = trustedPeers
     }
 
-    /// Resilient decoder preserves `localPeerID` & user preferences across schema upgrades.
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.schemaVersion = (try? c.decode(Int.self, forKey: .schemaVersion)) ?? 1
+        let ver = (try? c.decode(Int.self, forKey: .schemaVersion)) ?? 1
+        self.schemaVersion = ver
         self.localPeerID = (try? c.decode(String.self, forKey: .localPeerID)) ?? UUID().uuidString
         self.link = (try? c.decode(LinkConfig.self, forKey: .link)) ?? LinkConfig()
-        self.clipboard = (try? c.decode(ClipboardSettings.self, forKey: .clipboard)) ?? ClipboardSettings()
+        var clip = (try? c.decode(ClipboardSettings.self, forKey: .clipboard)) ?? ClipboardSettings()
+        // S1-02 fix: migrate legacy 1024 MiB default up to 2048 MiB when upgrading from v0.1
+        if ver < 2 && clip.maxArchiveMB == 1024 {
+            clip.maxArchiveMB = 2048
+        }
+        self.clipboard = clip
         self.bleKeepaliveEnabled = (try? c.decode(Bool.self, forKey: .bleKeepaliveEnabled)) ?? true
         self.bleIntervalSeconds = (try? c.decode(Double.self, forKey: .bleIntervalSeconds)) ?? 8.0
+        self.trustedPeers = (try? c.decode([String: String].self, forKey: .trustedPeers)) ?? [:]
     }
 
     static func defaultSettings() -> AppSettings {
@@ -73,7 +83,7 @@ struct AppSettings: Codable, Equatable {
         return String(chars.prefix(4)) + "-" + String(chars.suffix(4))
     }
 
-    static func load() -> AppSettings {
+    static func load() -> (settings: AppSettings, keychainWarning: String?) {
         var loaded: AppSettings
         if let data = UserDefaults.standard.data(forKey: storageKey),
            let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
@@ -82,31 +92,47 @@ struct AppSettings: Codable, Equatable {
             loaded = defaultSettings()
         }
 
-        // Migrate legacy UserDefaults pairingCode into Keychain and scrub from UserDefaults!
-        if let keychainCode = KeychainHelper.loadPairingCode(), !keychainCode.isEmpty {
-            loaded.link.pairingCode = keychainCode
-        } else if !loaded.link.pairingCode.isEmpty {
-            _ = KeychainHelper.savePairingCode(loaded.link.pairingCode)
-        } else {
-            let fresh = generatePairingCode()
-            loaded.link.pairingCode = fresh
-            _ = KeychainHelper.savePairingCode(fresh)
+        var warning: String? = nil
+        // S1-16 fix: distinguish Keychain notFound vs real Keychain failure; never scrub legacy code if save fails!
+        switch KeychainHelper.loadPairingCode() {
+        case .found(let code) where !code.isEmpty:
+            loaded.link.pairingCode = code
+        case .notFound, .found:
+            if loaded.link.pairingCode.isEmpty {
+                loaded.link.pairingCode = generatePairingCode()
+            }
+            let status = KeychainHelper.savePairingCode(loaded.link.pairingCode)
+            if status != errSecSuccess {
+                warning = "钥匙串写入受限（OSStatus \(status)），本次会话暂用内存配对码"
+            }
+        case .failed(let status):
+            warning = "钥匙串读取失败（OSStatus \(status)），请检查本机钥匙串解锁状态"
+            if loaded.link.pairingCode.isEmpty {
+                loaded.link.pairingCode = generatePairingCode()
+            }
         }
+
         loaded.schemaVersion = currentSchemaVersion
-        loaded.save()
-        return loaded
+        _ = loaded.save()
+        return (loaded, warning)
     }
 
-    func save() {
-        // Persist pairing code strictly in Keychain, never plaintext in UserDefaults JSON
+    /// Saves non-secret settings to UserDefaults and pairing code to Keychain.
+    /// Returns `errSecSuccess` when Keychain persistence succeeded; preserves legacy fallback if Keychain fails.
+    @discardableResult
+    func save() -> OSStatus {
+        var keychainStatus: OSStatus = errSecSuccess
         if !link.pairingCode.isEmpty {
-            _ = KeychainHelper.savePairingCode(link.pairingCode)
+            keychainStatus = KeychainHelper.savePairingCode(link.pairingCode)
         }
-        var sanitized = self
-        sanitized.link.pairingCode = ""
-        sanitized.schemaVersion = Self.currentSchemaVersion
-        if let data = try? JSONEncoder().encode(sanitized) {
+        var copy = self
+        if keychainStatus == errSecSuccess {
+            copy.link.pairingCode = ""
+        }
+        copy.schemaVersion = Self.currentSchemaVersion
+        if let data = try? JSONEncoder().encode(copy) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)
         }
+        return keychainStatus
     }
 }

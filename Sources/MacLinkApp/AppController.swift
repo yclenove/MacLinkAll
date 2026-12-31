@@ -45,6 +45,7 @@ final class AppController: ObservableObject {
     private let hotkeyManager = GlobalHotkeyManager()
     private var lifecycleCoordinator: SystemLifecycleCoordinator?
     private let fileWorkQueue = DispatchQueue(label: "com.maclinkall.filedrop", qos: .userInitiated)
+    private var activeDropIDs: Set<UUID> = []
     private var pendingDropTimers: [UUID: Task<Void, Never>] = [:]
     private var toastClearTask: Task<Void, Never>?
 
@@ -56,12 +57,12 @@ final class AppController: ObservableObject {
     }
 
     init() {
-        let loaded = AppSettings.load()
+        let (loaded, kcWarn) = AppSettings.load()
         self.settings = loaded
         self.draftPairingCode = loaded.link.pairingCode
         self.draftManualPeerHost = loaded.link.manualPeerHost
 
-        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.1"
+        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.2"
         self.appVersionLabel = "v\(shortVer)"
 
         let deviceName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
@@ -71,6 +72,9 @@ final class AppController: ObservableObject {
         self.linkManager = LinkManager(localIdentity: identity, config: loaded.link)
         self.clipboardEngine = ClipboardEngine(localPeerID: loaded.localPeerID, settings: loaded.clipboard)
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
+        if let kcWarn {
+            self.toastMessage = kcWarn
+        }
 
         wireCallbacks()
         refreshSystemStateAsync()
@@ -104,13 +108,14 @@ final class AppController: ObservableObject {
         lifecycleCoordinator = nil
         for (_, task) in pendingDropTimers { task.cancel() }
         pendingDropTimers.removeAll()
+        activeDropIDs.removeAll()
+        activeFileDropCount = 0
         hotkeyManager.unregister()
         clipboardEngine.stop()
         bleService.stop()
         linkManager.stop()
     }
 
-    /// Runs `NetworkInterfaceInspector` and `UniversalClipboardDecoupler` off MainActor to keep UI crisp.
     func refreshSystemStateAsync() {
         Task.detached(priority: .utility) { [weak self] in
             let ifaces = NetworkInterfaceInspector.activeInterfaces()
@@ -123,7 +128,7 @@ final class AppController: ObservableObject {
     }
 
     func saveAndApplySettings() {
-        settings.save()
+        _ = settings.save()
         clipboardEngine.settings = settings.clipboard
         linkManager.updateConfig(settings.link)
         applyBLEConfig()
@@ -139,23 +144,38 @@ final class AppController: ObservableObject {
         }
         settings.link.pairingCode = trimmed
         draftPairingCode = trimmed
-        saveAndApplySettings()
-        showToast("配对码已安全存入钥匙串并重连")
+        let status = settings.save()
+        clipboardEngine.settings = settings.clipboard
+        linkManager.updateConfig(settings.link)
+        if status == errSecSuccess {
+            showToast("配对码已安全存入钥匙串并重连")
+        } else {
+            showToast("钥匙串保存失败（OSStatus \(status)），已按当前配对码重连")
+        }
     }
 
     func generateNewPairingCode() {
         let code = AppSettings.generatePairingCode()
         draftPairingCode = code
         settings.link.pairingCode = code
-        saveAndApplySettings()
+        let status = settings.save()
+        linkManager.updateConfig(settings.link)
         copyPairingCodeToClipboard()
+        if status != errSecSuccess {
+            showToast("已生成并复制配对码，但钥匙串写入返回 \(status)")
+        }
     }
 
+    /// S0-05 fix: routes through `clipboardEngine.writeLocalOnlySecret` so pairing code NEVER enters history or sync!
     func copyPairingCodeToClipboard() {
-        let pb = NSPasteboard.general
-        pb.prepareForNewContents(with: .currentHostOnly)
-        pb.setString(draftPairingCode, forType: .string)
-        showToast("已复制配对码，可在另一台 Mac 粘贴使用")
+        clipboardEngine.writeLocalOnlySecret(draftPairingCode)
+        showToast("已仅在本机复制配对码（不会记入历史或发往对端）")
+    }
+
+    func forgetTrustedPeers() {
+        settings.trustedPeers.removeAll()
+        _ = settings.save()
+        showToast("已清空已记录的信任设备列表")
     }
 
     func applyDraftManualPeerHost() {
@@ -208,7 +228,7 @@ final class AppController: ObservableObject {
         case .readable(let msg), .restricted(let msg):
             showToast(msg)
         case .unknown:
-            break
+            showToast("当前剪贴板为空，请先在任意应用复制一段文字再点测试")
         }
     }
 
@@ -266,18 +286,21 @@ final class AppController: ObservableObject {
 
     func sendDirectFileDrop(urls: [URL]) {
         guard !urls.isEmpty else { return }
-        guard isConnected else {
+        // S0-06 fix: capture exact target peerID BEFORE packing so files can NEVER mis-deliver to a different Mac!
+        guard case .connected(let targetPeerID, let targetPeerName, _, _, _) = connectionState else {
             showToast("未连接到对端 Mac，无法直传文件")
             return
         }
+
         let transferID = UUID()
         let peerID = localIdentity.peerID
         let maxPayloadBytes = UInt64(settings.clipboard.maxArchiveMB) * 1024 * 1024
         let stagingDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("MacLinkAll/OutboundDrops", isDirectory: true)
 
-        activeFileDropCount += 1
-        showToast("正在流式打包直传 \(urls.count) 个项目…")
+        activeDropIDs.insert(transferID)
+        activeFileDropCount = activeDropIDs.count
+        showToast("正在流式打包直传至 \(targetPeerName)（\(urls.count) 项）…")
 
         fileWorkQueue.async { [weak self] in
             guard let self else { return }
@@ -302,23 +325,33 @@ final class AppController: ObservableObject {
                 let sizeStr = ByteCountFormatter.string(fromByteCount: Int64(artifact.archiveByteCount), countStyle: .file)
                 let names = artifact.topLevelNames.joined(separator: ", ")
 
-                self.linkManager.sendFileDrop(offer: offer, source: source) { [weak self] queued in
-                    Task { @MainActor [weak self] in
-                        guard let self else { return }
-                        if !queued {
-                            self.activeFileDropCount = max(0, self.activeFileDropCount - 1)
-                            self.showToast("直传取消：打包期间与对端断开了连接")
-                            return
+                self.linkManager.sendFileDrop(
+                    offer: offer,
+                    source: source,
+                    expectedPeerID: targetPeerID,
+                    onQueued: { [weak self] queued in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            if !queued {
+                                self.finishDropTracking(transferID: transferID)
+                                self.showToast("直传已安全取消：打包期间对端断开或切换了设备")
+                                return
+                            }
+                            self.showToast("正在流式发送 \(names) (\(sizeStr)) → \(targetPeerName)…")
                         }
-                        self.showToast("正在流式发送 \(names) (\(sizeStr))，等待对端签收…")
-                        self.startDropAckTimeout(transferID: transferID, label: names)
+                    },
+                    onAllChunksSent: { [weak self] in
+                        // S1-11 fix: start ACK wait timer ONLY after all chunks finished sending!
+                        Task { @MainActor [weak self] in
+                            self?.startDropAckTimeout(transferID: transferID, label: names)
+                        }
                     }
-                }
+                )
             } catch {
                 try? FileManager.default.removeItem(at: archiveURL)
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.activeFileDropCount = max(0, self.activeFileDropCount - 1)
+                    self.finishDropTracking(transferID: transferID)
                     self.showToast("直传打包失败：\(error.localizedDescription)")
                 }
             }
@@ -337,14 +370,21 @@ final class AppController: ObservableObject {
 
     // MARK: - Wiring & Private Helpers
 
+    private func finishDropTracking(transferID: UUID) {
+        pendingDropTimers.removeValue(forKey: transferID)?.cancel()
+        activeDropIDs.remove(transferID)
+        activeFileDropCount = activeDropIDs.count
+    }
+
     private func startDropAckTimeout(transferID: UUID, label: String) {
+        guard activeDropIDs.contains(transferID) else { return }
         pendingDropTimers[transferID]?.cancel()
         pendingDropTimers[transferID] = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 90_000_000_000)
+            try? await Task.sleep(nanoseconds: 60_000_000_000)
             guard !Task.isCancelled, let self else { return }
-            if self.pendingDropTimers.removeValue(forKey: transferID) != nil {
-                self.activeFileDropCount = max(0, self.activeFileDropCount - 1)
-                self.showToast("等待对端签收超时（\(label)），请检查连接状态")
+            if self.activeDropIDs.contains(transferID) {
+                self.finishDropTracking(transferID: transferID)
+                self.showToast("等待对端签收超时（\(label)），请检查对端下载目录")
             }
         }
     }
@@ -360,6 +400,9 @@ final class AppController: ObservableObject {
         }
         clipboardEngine.onStatusNotice = { [weak self] msg in
             self?.showToast(msg)
+        }
+        clipboardEngine.onPauseRequestedCancel = { [weak self] in
+            self?.linkManager.cancelPendingClipboardTransfers()
         }
     }
 
@@ -387,12 +430,10 @@ final class AppController: ObservableObject {
     }
 
     private func broadcastLocalStatus() {
-        // S2 fix: report ACTUAL connected TCP path instead of guessing interfaces.first!
-        let active = linkManager.activeConnectionSummary
-        let fallback = interfaces.first
+        guard let active = linkManager.activeConnectionSummary else { return }
         let status = PeerStatusPayload(
-            interfaceName: active?.interfaceName ?? fallback?.name ?? "auto",
-            linkTier: active?.tier ?? fallback?.tier ?? .other,
+            interfaceName: active.interfaceName,
+            linkTier: active.tier,
             bleKeepaliveActive: bleStatus.isHealthy,
             universalClipboardDecoupled: diagnostics.universalClipboardDisabled,
             wifiBandWarning: diagnostics.wifiWarning
@@ -413,7 +454,6 @@ final class AppController: ObservableObject {
             let formatter = DateFormatter()
             formatter.dateFormat = "yyyyMMdd-HHmmss"
             let shortID = String(drop.offer.transferID.uuidString.prefix(8)).lowercased()
-            // S0-02 fix: include transferID suffix so two drops in the same second NEVER overwrite each other!
             let folderName = "\(formatter.string(from: Date()))-\(shortID)"
             let destDir = downloads
                 .appendingPathComponent("MacLinkAll", isDirectory: true)
@@ -456,7 +496,11 @@ extension AppController: LinkManagerDelegate {
             guard let self else { return }
             self.connectionState = state
             self.onIconStateChanged?(state)
-            if case .connected = state {
+            if case .connected(let peerID, let peerName, _, _, _) = state {
+                if self.settings.trustedPeers[peerID] != peerName {
+                    self.settings.trustedPeers[peerID] = peerName
+                    _ = self.settings.save()
+                }
                 self.broadcastLocalStatus()
             }
         }
@@ -487,8 +531,9 @@ extension AppController: LinkManagerDelegate {
     nonisolated func linkManager(_ manager: LinkManager, didReceiveFileDropAck ack: FileDropAckPayload) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.pendingDropTimers.removeValue(forKey: ack.transferID)?.cancel()
-            self.activeFileDropCount = max(0, self.activeFileDropCount - 1)
+            // S1-11 fix: ignore duplicate or unknown late ACKs cleanly
+            guard self.activeDropIDs.contains(ack.transferID) else { return }
+            self.finishDropTracking(transferID: ack.transferID)
             if ack.succeeded {
                 self.showToast("对端已无损签收直传文件")
             } else {

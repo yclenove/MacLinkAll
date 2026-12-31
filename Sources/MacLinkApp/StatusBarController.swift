@@ -146,7 +146,7 @@ final class StatusBarController {
         let symbolName = isDragHovering ? "arrow.up.doc.fill" : "link.circle.fill"
         let dotColor: NSColor
         switch lastState {
-        case .connected(_, _, let tier, _):
+        case .connected(_, _, _, let tier, _):
             dotColor = (tier == .thunderbolt || tier == .wiredEthernet) ? .systemGreen : .systemBlue
         case .connecting:
             dotColor = .systemOrange
