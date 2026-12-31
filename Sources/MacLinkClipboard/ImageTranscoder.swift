@@ -7,7 +7,28 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+public struct ImageMetadata: Sendable {
+    public let width: Int
+    public let height: Int
+    public var pixelCount: Int { width * height }
+}
+
 public enum ImageTranscoder {
+    /// Maximum decoded pixel budget before refusing in-memory TIFF re-encoding (prevents 8K+ RGBA spikes).
+    public static let maxTIFFTranscodePixels: Int = 36_000_000 // ~6000x6000
+
+    /// Reads image dimensions from header WITHOUT decoding pixel data into RAM.
+    public static func inspectMetadata(_ rawData: Data) -> ImageMetadata? {
+        guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? Int,
+              let h = props[kCGImagePropertyPixelHeight] as? Int,
+              w > 0, h > 0 else {
+            return nil
+        }
+        return ImageMetadata(width: w, height: h)
+    }
+
     /// Hardware-accelerated lossless conversion of arbitrary image bytes (TIFF/BMP/HEIC/PNG) to PNG.
     public static func transcodeToPNG(_ rawData: Data) -> Data? {
         guard let source = CGImageSourceCreateWithData(rawData as CFData, nil),
@@ -30,8 +51,12 @@ public enum ImageTranscoder {
         return mutableData as Data
     }
 
-    /// Generates an uncompressed/LZW TIFF representation alongside PNG for WeChat/QQ/legacy AppKit paste compatibility.
+    /// Generates an LZW lossless TIFF representation alongside PNG for WeChat/QQ/AppKit paste compatibility,
+    /// guarded by pixel budget so giant images do not spike memory.
     public static func transcodeToTIFF(_ pngData: Data) -> Data? {
+        if let meta = inspectMetadata(pngData), meta.pixelCount > maxTIFFTranscodePixels {
+            return nil
+        }
         guard let source = CGImageSourceCreateWithData(pngData as CFData, nil),
               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             return nil
@@ -47,7 +72,7 @@ public enum ImageTranscoder {
         }
         let options: [CFString: Any] = [
             kCGImagePropertyTIFFDictionary: [
-                kCGImagePropertyTIFFCompression: 5 // LZW lossless compression
+                kCGImagePropertyTIFFCompression: 5 // LZW lossless
             ]
         ]
         CGImageDestinationAddImage(dest, cgImage, options as CFDictionary)
@@ -55,6 +80,28 @@ public enum ImageTranscoder {
             return nil
         }
         return mutableData as Data
+    }
+
+    /// Downscales an image directly from compressed bytes using `CGImageSourceCreateThumbnailAtIndex`
+    /// without decoding the full bitmap (ideal for popover 40x40pt @2x thumbnails).
+    public static func makeThumbnailPNG(_ imageData: Data, maxPixelSize: Int = 96) -> Data? {
+        guard let source = CGImageSourceCreateWithData(imageData as CFData, nil) else { return nil }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cgThumb = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
+            return nil
+        }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cgThumb, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
     }
 
     public static func isPNG(_ data: Data) -> Bool {

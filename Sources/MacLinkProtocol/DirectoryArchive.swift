@@ -5,23 +5,19 @@
 import CryptoKit
 import Foundation
 
-public struct ArchiveSummary: Sendable {
-    public let data: Data
-    public let sha256: String
-    public let entryCount: Int
-    public let topLevelNames: [String]
-}
-
-/// Deterministic, dependency-free directory & file tree archive (`MLAR1`)
-/// with strict path-traversal, symlink rejection, empty-directory preservation,
-/// Unicode filename support, and whole-archive SHA-256 verification.
+/// True disk-backed streaming `MLAR1` directory & file archive.
+/// - Zero whole-file RAM buffers: streams in 256 KiB slices via `FileHandle`
+/// - Separates raw payload budget (default 2 GiB) from archive metadata overhead
+/// - Skips symlinks BEFORE registering top-level names; validates depth, length, entry count
+/// - Unpacks into private same-volume staging, restores dir permissions bottom-up after file writes,
+///   then atomically moves into destination with zero same-second collisions.
 public enum DirectoryArchive {
     private static let entryTypeFile: UInt8 = 0
     private static let entryTypeDirectory: UInt8 = 1
 
     public static func validateRelativePath(_ rawPath: String) throws -> String {
-        guard !rawPath.isEmpty else {
-            throw MacLinkError.unsafeArchivePath("<empty>")
+        guard !rawPath.isEmpty, rawPath.utf8.count <= MacLinkConstants.maxArchivePathLength else {
+            throw MacLinkError.unsafeArchivePath(rawPath.isEmpty ? "<empty>" : "<path-too-long>")
         }
         guard !rawPath.utf8.contains(0) else {
             throw MacLinkError.unsafeArchivePath(rawPath)
@@ -30,6 +26,9 @@ public enum DirectoryArchive {
             throw MacLinkError.unsafeArchivePath(rawPath)
         }
         let components = rawPath.split(separator: "/", omittingEmptySubsequences: false)
+        guard components.count <= MacLinkConstants.maxArchiveDirectoryDepth else {
+            throw MacLinkError.unsafeArchivePath(rawPath)
+        }
         for comp in components {
             if comp.isEmpty || comp == "." || comp == ".." {
                 throw MacLinkError.unsafeArchivePath(rawPath)
@@ -41,36 +40,142 @@ public enum DirectoryArchive {
         return rawPath
     }
 
-    public static func pack(
+    /// Streams `urls` directly into an `MLAR1` archive file on disk without holding file payloads in RAM.
+    public static func packToFile(
         urls: [URL],
-        maxBytes: UInt64 = MacLinkConstants.defaultMaxArchiveBytes
-    ) throws -> ArchiveSummary {
+        destinationArchiveURL: URL,
+        maxPayloadBytes: UInt64 = MacLinkConstants.defaultMaxArchivePayloadBytes,
+        shouldCancel: (@Sendable () -> Bool)? = nil
+    ) throws -> ArchiveArtifact {
         let fm = FileManager.default
-        var entries: [(isDir: Bool, mode: UInt16, relPath: String, data: Data)] = []
+        let parentDir = destinationArchiveURL.deletingLastPathComponent()
+        try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+
+        if fm.fileExists(atPath: destinationArchiveURL.path) {
+            try fm.removeItem(at: destinationArchiveURL)
+        }
+        guard fm.createFile(atPath: destinationArchiveURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw MacLinkError.ioFailure("Unable to create staging archive at \(destinationArchiveURL.path)")
+        }
+
+        let outHandle = try FileHandle(forUpdating: destinationArchiveURL)
+        var succeeded = false
+        defer {
+            try? outHandle.close()
+            if !succeeded {
+                try? fm.removeItem(at: destinationArchiveURL)
+            }
+        }
+
+        // Write 9-byte MLAR1 header with 0 placeholder for entryCount (backfilled at end)
+        var header = Data(capacity: 9)
+        header.append(contentsOf: MacLinkConstants.archiveMagic)
+        FrameCodec.appendUInt32BE(0, to: &header)
+        try outHandle.write(contentsOf: header)
+
+        var entryCount = 0
         var totalPayloadBytes: UInt64 = 0
         var topLevelNames: [String] = []
         var usedTopNames: Set<String> = []
 
+        func ensureNotCancelled() throws {
+            if shouldCancel?() == true {
+                throw MacLinkError.cancelled
+            }
+        }
+
+        func writeDirectoryEntry(relPath: String, mode: UInt16) throws {
+            entryCount += 1
+            guard entryCount <= MacLinkConstants.maxArchiveEntries else {
+                throw MacLinkError.archiveTooLarge(totalPayloadBytes)
+            }
+            let pathBytes = Data(relPath.utf8)
+            var record = Data(capacity: 15 + pathBytes.count)
+            record.append(entryTypeDirectory)
+            FrameCodec.appendUInt16BE(mode, to: &record)
+            FrameCodec.appendUInt32BE(UInt32(pathBytes.count), to: &record)
+            record.append(pathBytes)
+            FrameCodec.appendUInt64BE(0, to: &record)
+            try outHandle.write(contentsOf: record)
+        }
+
+        func streamFileEntry(fileURL: URL, relPath: String, mode: UInt16) throws {
+            try ensureNotCancelled()
+            entryCount += 1
+            guard entryCount <= MacLinkConstants.maxArchiveEntries else {
+                throw MacLinkError.archiveTooLarge(totalPayloadBytes)
+            }
+            let attrs = try fm.attributesOfItem(atPath: fileURL.path)
+            let expectedSize = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+            totalPayloadBytes += expectedSize
+            if totalPayloadBytes > maxPayloadBytes {
+                throw MacLinkError.archiveTooLarge(totalPayloadBytes)
+            }
+
+            let pathBytes = Data(relPath.utf8)
+            var record = Data(capacity: 15 + pathBytes.count)
+            record.append(entryTypeFile)
+            FrameCodec.appendUInt16BE(mode, to: &record)
+            FrameCodec.appendUInt32BE(UInt32(pathBytes.count), to: &record)
+            record.append(pathBytes)
+            FrameCodec.appendUInt64BE(expectedSize, to: &record)
+            try outHandle.write(contentsOf: record)
+
+            if expectedSize > 0 {
+                let inHandle = try FileHandle(forReadingFrom: fileURL)
+                defer { try? inHandle.close() }
+                var copied: UInt64 = 0
+                while copied < expectedSize {
+                    try ensureNotCancelled()
+                    let written: UInt64 = try autoreleasepool {
+                        let toRead = Int(min(UInt64(MacLinkConstants.streamingBufferSize), expectedSize - copied))
+                        guard let chunk = try inHandle.read(upToCount: toRead), !chunk.isEmpty else {
+                            throw MacLinkError.sourceFileChanged(relPath)
+                        }
+                        try outHandle.write(contentsOf: chunk)
+                        return UInt64(chunk.count)
+                    }
+                    copied += written
+                }
+                // Verify file did not grow unexpectedly
+                let grew: Bool = try autoreleasepool {
+                    if let extra = try inHandle.read(upToCount: 1), !extra.isEmpty {
+                        return true
+                    }
+                    return false
+                }
+                if grew {
+                    throw MacLinkError.sourceFileChanged(relPath)
+                }
+            }
+        }
+
         for rawURL in urls {
+            try ensureNotCancelled()
             let resolvedURL = (rawURL as NSURL).filePathURL ?? rawURL
             let standardized = resolvedURL.standardizedFileURL
-            let baseName = uniqueTopName(standardized.lastPathComponent, used: &usedTopNames)
-            let safeBase = try validateRelativePath(baseName)
-            topLevelNames.append(safeBase)
 
             let resourceValues = try standardized.resourceValues(forKeys: [
                 .isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey,
             ])
+            // Filter symlinks & special nodes BEFORE adding to topLevelNames (fixes S1-13)
             if resourceValues.isSymbolicLink == true {
                 continue
             }
+            guard resourceValues.isDirectory == true || resourceValues.isRegularFile == true else {
+                continue
+            }
+
+            let baseName = uniqueTopName(standardized.lastPathComponent, used: &usedTopNames)
+            let safeBase = try validateRelativePath(baseName)
+            topLevelNames.append(safeBase)
 
             if resourceValues.isDirectory == true {
-                let dirMode = posixPermissions(of: standardized)
-                entries.append((true, dirMode, safeBase, Data()))
+                try writeDirectoryEntry(relPath: safeBase, mode: posixPermissions(of: standardized))
 
                 var queue: [(dirURL: URL, relPrefix: String)] = [(standardized, safeBase)]
                 while !queue.isEmpty {
+                    try ensureNotCancelled()
                     let (currentDir, relPrefix) = queue.removeFirst()
                     let children = try fm.contentsOfDirectory(
                         at: currentDir,
@@ -89,154 +194,273 @@ public enum DirectoryArchive {
                         let mode = posixPermissions(of: child)
 
                         if childValues.isDirectory == true {
-                            entries.append((true, mode, fullRel, Data()))
+                            try writeDirectoryEntry(relPath: fullRel, mode: mode)
                             queue.append((child, fullRel))
                         } else if childValues.isRegularFile == true {
-                            let fileData = try Data(contentsOf: child, options: .mappedIfSafe)
-                            totalPayloadBytes += UInt64(fileData.count)
-                            if totalPayloadBytes > maxBytes {
-                                throw MacLinkError.archiveTooLarge(totalPayloadBytes)
-                            }
-                            entries.append((false, mode, fullRel, fileData))
-                        }
-                        if entries.count > MacLinkConstants.maxArchiveEntries {
-                            throw MacLinkError.archiveTooLarge(totalPayloadBytes)
+                            try streamFileEntry(fileURL: child, relPath: fullRel, mode: mode)
                         }
                     }
                 }
-            } else if resourceValues.isRegularFile == true {
-                let fileData = try Data(contentsOf: standardized, options: .mappedIfSafe)
-                totalPayloadBytes += UInt64(fileData.count)
-                if totalPayloadBytes > maxBytes {
-                    throw MacLinkError.archiveTooLarge(totalPayloadBytes)
+            } else {
+                try streamFileEntry(fileURL: standardized, relPath: safeBase, mode: posixPermissions(of: standardized))
+            }
+        }
+
+        guard entryCount > 0 else {
+            throw MacLinkError.invalidPayload("No regular files or directories to pack")
+        }
+
+        // Backfill exact entryCount at byte offset 5
+        try outHandle.seek(toOffset: 5)
+        var countBE = UInt32(entryCount).bigEndian
+        let countData = withUnsafeBytes(of: &countBE) { Data($0) }
+        try outHandle.write(contentsOf: countData)
+        try outHandle.synchronize()
+
+        // Stream archive sequentially to compute exact byte count and SHA-256 (autoreleasepool per slice!)
+        try outHandle.seek(toOffset: 0)
+        var hasher = SHA256()
+        var archiveByteCount: UInt64 = 0
+        while true {
+            try ensureNotCancelled()
+            let readCount: UInt64 = try autoreleasepool {
+                guard let chunk = try outHandle.read(upToCount: MacLinkConstants.streamingBufferSize), !chunk.isEmpty else {
+                    return 0
                 }
-                let mode = posixPermissions(of: standardized)
-                entries.append((false, mode, safeBase, fileData))
+                hasher.update(data: chunk)
+                return UInt64(chunk.count)
             }
+            if readCount == 0 { break }
+            archiveByteCount += readCount
         }
+        let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
 
-        var archive = Data()
-        archive.append(contentsOf: MacLinkConstants.archiveMagic)
-        FrameCodec.appendUInt32BE(UInt32(entries.count), to: &archive)
-
-        for entry in entries {
-            archive.append(entry.isDir ? entryTypeDirectory : entryTypeFile)
-            FrameCodec.appendUInt16BE(entry.mode, to: &archive)
-            let pathBytes = Data(entry.relPath.utf8)
-            FrameCodec.appendUInt32BE(UInt32(pathBytes.count), to: &archive)
-            archive.append(pathBytes)
-            FrameCodec.appendUInt64BE(UInt64(entry.data.count), to: &archive)
-            if !entry.data.isEmpty {
-                archive.append(entry.data)
-            }
-        }
-
-        let digest = PairingCrypto.sha256Hex(archive)
-        return ArchiveSummary(
-            data: archive,
+        succeeded = true
+        return ArchiveArtifact(
+            fileURL: destinationArchiveURL,
+            archiveByteCount: archiveByteCount,
+            payloadByteCount: totalPayloadBytes,
             sha256: digest,
-            entryCount: entries.count,
+            entryCount: entryCount,
             topLevelNames: topLevelNames
         )
     }
 
-    public static func unpack(
-        data: Data,
+    /// Streams `archiveURL` into a private staging directory on the same volume, verifies SHA-256,
+    /// restores directory permissions bottom-up AFTER file writes, and atomically publishes to `destinationRoot`.
+    public static func unpackFromFile(
+        archiveURL: URL,
         expectedSHA256: String? = nil,
         to destinationRoot: URL,
-        maxBytes: UInt64 = MacLinkConstants.defaultMaxArchiveBytes
+        maxPayloadBytes: UInt64 = MacLinkConstants.defaultMaxArchivePayloadBytes
     ) throws -> [URL] {
+        let fm = FileManager.default
+        let archiveAttrs = try fm.attributesOfItem(atPath: archiveURL.path)
+        let archiveSize = (archiveAttrs[.size] as? NSNumber)?.uint64Value ?? 0
+        guard archiveSize >= 9 else {
+            throw MacLinkError.truncatedFrame
+        }
+        guard archiveSize <= maxPayloadBytes + MacLinkConstants.archiveHeaderOverheadAllowance else {
+            throw MacLinkError.archiveTooLarge(archiveSize)
+        }
+
+        // Check available volume space on destination parent (need archiveSize + 32 MiB margin)
+        let destParent = destinationRoot.deletingLastPathComponent()
+        try fm.createDirectory(at: destParent, withIntermediateDirectories: true)
+        if let avail = availableVolumeBytes(at: destParent) {
+            let needed = archiveSize + (32 * 1024 * 1024)
+            if avail < needed {
+                throw MacLinkError.insufficientDiskSpace(required: needed, available: avail)
+            }
+        }
+
+        // Pass 1 (if expectedSHA256 given): verify whole-archive SHA-256 before writing anything to target
         if let expected = expectedSHA256 {
-            let actual = PairingCrypto.sha256Hex(data)
+            let actual = try sha256OfFile(archiveURL)
             guard actual.lowercased() == expected.lowercased() else {
                 throw MacLinkError.checksumMismatch(expected: expected, actual: actual)
             }
         }
 
-        guard data.count >= 9 else {
-            throw MacLinkError.truncatedFrame
+        // Create isolated private staging directory on the SAME volume for atomic move
+        let stagingDir = destParent.appendingPathComponent(".maclink-stage-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        var published = false
+        defer {
+            if !published {
+                try? fm.removeItem(at: stagingDir)
+            }
         }
-        let headerBytes = [UInt8](data.prefix(9))
+
+        let canonicalStaging = stagingDir.resolvingSymlinksInPath().standardizedFileURL
+        let inHandle = try FileHandle(forReadingFrom: archiveURL)
+        defer { try? inHandle.close() }
+
+        func readExact(_ count: Int) throws -> Data {
+            var out = Data(capacity: count)
+            while out.count < count {
+                guard let piece = try inHandle.read(upToCount: count - out.count), !piece.isEmpty else {
+                    throw MacLinkError.truncatedFrame
+                }
+                out.append(piece)
+            }
+            return out
+        }
+
+        let headerBytes = [UInt8](try readExact(9))
         for i in 0..<5 {
             guard headerBytes[i] == MacLinkConstants.archiveMagic[i] else {
                 throw MacLinkError.invalidMagic
             }
         }
-
         let entryCount = Int(FrameCodec.readUInt32BE(headerBytes, offset: 5))
-        guard entryCount <= MacLinkConstants.maxArchiveEntries else {
-            throw MacLinkError.archiveTooLarge(UInt64(data.count))
+        guard entryCount > 0, entryCount <= MacLinkConstants.maxArchiveEntries else {
+            throw MacLinkError.archiveTooLarge(archiveSize)
         }
 
-        let fm = FileManager.default
-        try fm.createDirectory(at: destinationRoot, withIntermediateDirectories: true)
-        let canonicalDest = destinationRoot.resolvingSymlinksInPath().standardizedFileURL
-
-        var cursor = 9
-        var extractedBytes: UInt64 = 0
-        var topLevelSet: [String] = []
+        var extractedPayloadBytes: UInt64 = 0
+        var topLevelOrder: [String] = []
         var seenTop: Set<String> = []
+        var deferredDirPermissions: [(url: URL, mode: Int)] = []
 
         for _ in 0..<entryCount {
-            guard cursor + 15 <= data.count else {
-                throw MacLinkError.truncatedFrame
-            }
-            let meta = [UInt8](data.subdata(in: cursor..<(cursor + 7)))
+            let meta = [UInt8](try readExact(7))
             let typeByte = meta[0]
-            let mode = FrameCodec.readUInt16BE(meta, offset: 1)
+            let mode = Int(FrameCodec.readUInt16BE(meta, offset: 1) & 0o777)
             let pathLen = Int(FrameCodec.readUInt32BE(meta, offset: 3))
-            cursor += 7
-
-            guard cursor + pathLen + 8 <= data.count else {
-                throw MacLinkError.truncatedFrame
+            guard pathLen > 0, pathLen <= MacLinkConstants.maxArchivePathLength else {
+                throw MacLinkError.unsafeArchivePath("<invalid-length>")
             }
-            let pathData = data.subdata(in: cursor..<(cursor + pathLen))
-            cursor += pathLen
-
+            let pathData = try readExact(pathLen)
             guard let rawPath = String(data: pathData, encoding: .utf8) else {
                 throw MacLinkError.invalidPayload("Non-UTF8 path inside archive")
             }
             let safePath = try validateRelativePath(rawPath)
 
-            let lenBytes = [UInt8](data.subdata(in: cursor..<(cursor + 8)))
+            let lenBytes = [UInt8](try readExact(8))
             let dataLen = FrameCodec.readUInt64BE(lenBytes, offset: 0)
-            cursor += 8
-            guard dataLen <= UInt64(data.count - cursor) else {
-                throw MacLinkError.truncatedFrame
-            }
-            extractedBytes += dataLen
-            guard extractedBytes <= maxBytes else {
-                throw MacLinkError.archiveTooLarge(extractedBytes)
+            extractedPayloadBytes += dataLen
+            guard extractedPayloadBytes <= maxPayloadBytes else {
+                throw MacLinkError.archiveTooLarge(extractedPayloadBytes)
             }
 
-            let targetURL = canonicalDest.appendingPathComponent(safePath).standardizedFileURL
-            guard targetURL.path.hasPrefix(canonicalDest.path + "/") else {
+            let targetURL = canonicalStaging.appendingPathComponent(safePath).standardizedFileURL
+            guard targetURL.path.hasPrefix(canonicalStaging.path + "/") else {
                 throw MacLinkError.unsafeArchivePath(safePath)
             }
 
-            if let firstComp = safePath.split(separator: "/").first.map(String.init),
-               !seenTop.contains(firstComp) {
+            if let firstComp = safePath.split(separator: "/").first.map(String.init), !seenTop.contains(firstComp) {
                 seenTop.insert(firstComp)
-                topLevelSet.append(firstComp)
+                topLevelOrder.append(firstComp)
             }
 
             if typeByte == entryTypeDirectory {
+                guard dataLen == 0 else {
+                    throw MacLinkError.invalidPayload("Directory entry has non-zero payload")
+                }
+                // Create writable (0755) while populating children; restore original mode bottom-up afterwards
                 try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
-                try? fm.setAttributes([.posixPermissions: Int(mode & 0o777)], ofItemAtPath: targetURL.path)
+                deferredDirPermissions.append((targetURL, mode))
             } else if typeByte == entryTypeFile {
-                let parent = targetURL.deletingLastPathComponent()
-                try fm.createDirectory(at: parent, withIntermediateDirectories: true)
-                let fileSlice = data.subdata(in: cursor..<(cursor + Int(dataLen)))
-                try fileSlice.write(to: targetURL, options: .atomic)
-                try? fm.setAttributes([.posixPermissions: Int(mode & 0o777)], ofItemAtPath: targetURL.path)
+                try fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                guard fm.createFile(atPath: targetURL.path, contents: nil, attributes: [.posixPermissions: 0o644]) else {
+                    throw MacLinkError.ioFailure("Failed to create file \(safePath)")
+                }
+                let outFile = try FileHandle(forWritingTo: targetURL)
+                var remaining = dataLen
+                while remaining > 0 {
+                    let copied: UInt64 = try autoreleasepool {
+                        let sliceSize = Int(min(UInt64(MacLinkConstants.streamingBufferSize), remaining))
+                        let chunk = try readExact(sliceSize)
+                        try outFile.write(contentsOf: chunk)
+                        return UInt64(chunk.count)
+                    }
+                    remaining -= copied
+                }
+                try outFile.close()
+                try? fm.setAttributes([.posixPermissions: mode], ofItemAtPath: targetURL.path)
             } else {
                 throw MacLinkError.invalidPayload("Unknown archive entry type \(typeByte)")
             }
-
-            cursor += Int(dataLen)
         }
 
-        return topLevelSet.map { canonicalDest.appendingPathComponent($0) }
+        // Restore directory permissions bottom-up (deepest paths first) so read-only folders never block child creation
+        for item in deferredDirPermissions.sorted(by: { $0.url.path.count > $1.url.path.count }) {
+            try? fm.setAttributes([.posixPermissions: item.mode], ofItemAtPath: item.url.path)
+        }
+        try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stagingDir.path)
+
+        // Ensure unique final destination (zero same-second overwrite)
+        let finalRoot = uniqueDestinationDirectory(for: destinationRoot)
+        try fm.moveItem(at: stagingDir, to: finalRoot)
+        published = true
+
+        let canonicalFinal = finalRoot.resolvingSymlinksInPath().standardizedFileURL
+        return topLevelOrder.map { canonicalFinal.appendingPathComponent($0) }
+    }
+
+    public static func sha256OfFile(_ fileURL: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let count: Int = try autoreleasepool {
+                guard let chunk = try handle.read(upToCount: MacLinkConstants.streamingBufferSize), !chunk.isEmpty else {
+                    return 0
+                }
+                hasher.update(data: chunk)
+                return chunk.count
+            }
+            if count == 0 { break }
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func availableVolumeBytes(at dirURL: URL) -> UInt64? {
+        guard let vals = try? dirURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) else {
+            return nil
+        }
+        if let important = vals.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return UInt64(important)
+        }
+        if let basic = vals.volumeAvailableCapacity, basic > 0 {
+            return UInt64(basic)
+        }
+        return nil
+    }
+
+    // MARK: - Small-item convenience wrappers (for unit tests)
+
+    public static func pack(urls: [URL], maxBytes: UInt64 = MacLinkConstants.defaultMaxArchivePayloadBytes) throws -> (data: Data, sha256: String, entryCount: Int, topLevelNames: [String]) {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("mlar-\(UUID().uuidString).part")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let art = try packToFile(urls: urls, destinationArchiveURL: tmp, maxPayloadBytes: maxBytes)
+        let data = try Data(contentsOf: tmp)
+        return (data, art.sha256, art.entryCount, art.topLevelNames)
+    }
+
+    public static func unpack(data: Data, expectedSHA256: String? = nil, to destinationRoot: URL, maxBytes: UInt64 = MacLinkConstants.defaultMaxArchivePayloadBytes) throws -> [URL] {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("mlar-in-\(UUID().uuidString).part")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try data.write(to: tmp, options: .atomic)
+        return try unpackFromFile(archiveURL: tmp, expectedSHA256: expectedSHA256, to: destinationRoot, maxPayloadBytes: maxBytes)
+    }
+
+    private static func uniqueDestinationDirectory(for desired: URL) -> URL {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: desired.path) {
+            return desired
+        }
+        let base = desired.lastPathComponent
+        let parent = desired.deletingLastPathComponent()
+        var idx = 2
+        while true {
+            let candidate = parent.appendingPathComponent("\(base)-\(idx)", isDirectory: true)
+            if !fm.fileExists(atPath: candidate.path) {
+                return candidate
+            }
+            idx += 1
+        }
     }
 
     private static func posixPermissions(of url: URL) -> UInt16 {

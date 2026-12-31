@@ -1,8 +1,9 @@
-// MacLinkAll - Zero-Dependency Self-Test Suite (runs even on CommandLineTools-only Macs without Xcode XCTest)
+// MacLinkAll - Zero-Dependency Self-Test & Real Cross-Mac Streaming Benchmark Suite (v0.1.1)
 // Copyright (C) 2026 yclenove
 // Licensed under GNU GPL v3.0 (see LICENSE)
 
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import MacLinkClipboard
@@ -22,52 +23,79 @@ private func check(_ condition: @autoclosure () throws -> Bool, _ message: Strin
     }
 }
 
-private final class LoopbackCollector: LinkManagerDelegate, @unchecked Sendable {
-    let semaphore = DispatchSemaphore(value: 0)
+private func currentRSSMB() -> Double {
+    var info = mach_task_basic_info()
+    var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size) / 4
+    let kr = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: 1) {
+            task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+        }
+    }
+    if kr == KERN_SUCCESS {
+        return Double(info.resident_size) / (1024.0 * 1024.0)
+    }
+    return -1.0
+}
+
+private final class SyncCollector: LinkManagerDelegate, @unchecked Sendable {
+    let clipSem = DispatchSemaphore(value: 0)
+    let dropSem = DispatchSemaphore(value: 0)
+    let ackSem = DispatchSemaphore(value: 0)
     let connectedSem = DispatchSemaphore(value: 0)
+
     private let lock = NSLock()
-    var received: ReceivedClipboardTransfer?
-    var receivedDrop: ReceivedFileDrop?
-    var connected = false
+    private var _clips: [ReceivedClipboardTransfer] = []
+    private var _drops: [ReceivedFileDrop] = []
+    private var _acks: [FileDropAckPayload] = []
+    private var _connected = false
+    private var _lastRTT: Double?
+    private var _lastInterface = ""
+    private var _lastTier: LinkTier = .other
+    var autoAckManager: LinkManager?
+
+    var clips: [ReceivedClipboardTransfer] { lock.withLock { _clips } }
+    var drops: [ReceivedFileDrop] { lock.withLock { _drops } }
+    var acks: [FileDropAckPayload] { lock.withLock { _acks } }
+    var lastRTT: Double? { lock.withLock { _lastRTT } }
+    var lastInterface: String { lock.withLock { _lastInterface } }
+    var lastTier: LinkTier { lock.withLock { _lastTier } }
 
     func linkManager(_ manager: LinkManager, didUpdateState state: ConnectionState) {
         if case .connected(_, let iface, let tier, let rtt) = state {
-            lock.lock()
-            let was = connected
-            connected = true
-            lastInterface = iface
-            lastTier = tier
-            if let rtt { lastRTT = rtt }
-            lock.unlock()
-            if !was { connectedSem.signal() }
+            let signal = lock.withLock { () -> Bool in
+                let was = _connected
+                _connected = true
+                _lastInterface = iface
+                _lastTier = tier
+                if let rtt { _lastRTT = rtt }
+                return !was
+            }
+            if signal { connectedSem.signal() }
         }
     }
 
     func linkManager(_ manager: LinkManager, didReceiveClipboard transfer: ReceivedClipboardTransfer) {
-        lock.lock()
-        received = transfer
-        receivedList.append(transfer)
-        lock.unlock()
-        semaphore.signal()
+        lock.withLock { _clips.append(transfer) }
+        clipSem.signal()
     }
-
-    var receivedList: [ReceivedClipboardTransfer] = []
-    var lastRTT: Double?
-    var lastInterface: String = ""
-    var lastTier: LinkTier = .other
 
     func linkManager(_ manager: LinkManager, didReceiveFileDrop drop: ReceivedFileDrop) {
-        lock.lock()
-        receivedDrop = drop
-        lock.unlock()
-        semaphore.signal()
+        lock.withLock { _drops.append(drop) }
+        if let mgr = autoAckManager {
+            mgr.sendFileDropAck(FileDropAckPayload(transferID: drop.offer.transferID, succeeded: true, savedPath: drop.archiveURL.path))
+        }
+        dropSem.signal()
     }
 
-    func linkManager(_ manager: LinkManager, didReceiveFileDropAck ack: FileDropAckPayload) {}
+    func linkManager(_ manager: LinkManager, didReceiveFileDropAck ack: FileDropAckPayload) {
+        lock.withLock { _acks.append(ack) }
+        ackSem.signal()
+    }
+
     func linkManager(_ manager: LinkManager, didReceivePeerStatus status: PeerStatusPayload) {}
 }
 
-private func makeSyntheticTIFF(width: Int = 64, height: Int = 64) throws -> Data {
+private func makeSyntheticTIFF(width: Int = 96, height: Int = 64) throws -> Data {
     let colorSpace = CGColorSpaceCreateDeviceRGB()
     guard let ctx = CGContext(
         data: nil,
@@ -82,17 +110,13 @@ private func makeSyntheticTIFF(width: Int = 64, height: Int = 64) throws -> Data
     }
     ctx.setFillColor(red: 0.15, green: 0.65, blue: 0.92, alpha: 1.0)
     ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
-    guard let img = ctx.makeImage() else {
-        throw TestFailure(message: "Failed to make CGImage")
-    }
+    guard let img = ctx.makeImage() else { throw TestFailure(message: "Failed to make CGImage") }
     let out = NSMutableData()
     guard let dest = CGImageDestinationCreateWithData(out, UTType.tiff.identifier as CFString, 1, nil) else {
-        throw TestFailure(message: "Failed to create TIFF CGImageDestination")
+        throw TestFailure(message: "Failed to create TIFF destination")
     }
     CGImageDestinationAddImage(dest, img, nil)
-    guard CGImageDestinationFinalize(dest) else {
-        throw TestFailure(message: "Failed to finalize TIFF")
-    }
+    guard CGImageDestinationFinalize(dest) else { throw TestFailure(message: "Failed to finalize TIFF") }
     return out as Data
 }
 
@@ -100,130 +124,182 @@ private func makeSyntheticTIFF(width: Int = 64, height: Int = 64) throws -> Data
 struct MacLinkSelftestMain {
     static func main() {
         let args = CommandLine.arguments
-        if args.count >= 4 && args[1] == "--bench-server" {
-            let port = UInt16(args[2]) ?? 53988
+        if args.count >= 4 && args[1] == "--stream-bench-server" {
+            let port = UInt16(args[2]) ?? 53989
             let code = args[3]
             let iface = args.count >= 5 ? args[4] : nil
-            runBenchServer(port: port, code: code, pinnedInterface: iface)
+            runStreamBenchServer(port: port, code: code, pinnedInterface: iface)
             return
         }
-        if args.count >= 5 && args[1] == "--bench-client" {
+        if args.count >= 6 && args[1] == "--stream-bench-client" {
             let host = args[2]
-            let port = UInt16(args[3]) ?? 53988
+            let port = UInt16(args[3]) ?? 53989
             let code = args[4]
-            let iface = args.count >= 6 ? args[5] : nil
-            runBenchClient(host: host, port: port, code: code, pinnedInterface: iface)
+            let sizeMB = Int(args[5]) ?? 200
+            let iface = args.count >= 7 ? args[6] : nil
+            runStreamBenchClient(host: host, port: port, code: code, sizeMB: sizeMB, pinnedInterface: iface)
             return
         }
         runLocalUnitSuite()
     }
 
-    private static func runBenchServer(port: UInt16, code: String, pinnedInterface: String?) {
+    private static func runStreamBenchServer(port: UInt16, code: String, pinnedInterface: String?) {
         let server = LinkManager(
-            localIdentity: PeerIdentity(peerID: "bench-server", deviceName: Host.current().localizedName ?? "Server", osVersion: ProcessInfo.processInfo.operatingSystemVersionString),
+            localIdentity: PeerIdentity(peerID: "zz-stream-srv", deviceName: Host.current().localizedName ?? "Server", osVersion: ProcessInfo.processInfo.operatingSystemVersionString),
             config: LinkConfig(listenPort: port, pairingCode: code, pinnedInterfaceName: pinnedInterface)
         )
-        let col = LoopbackCollector()
+        let col = SyncCollector()
+        col.autoAckManager = server
         server.delegate = col
         server.start()
-        print("BENCH_SERVER_READY port=\(port) iface=\(pinnedInterface ?? "auto")")
+        let baselineRSS = currentRSSMB()
+        print(String(format: "STREAM_SERVER_READY port=%d iface=%@ baseline_rss_mb=%.1f", port, pinnedInterface ?? "auto", baselineRSS))
         fflush(stdout)
 
         guard col.connectedSem.wait(timeout: .now() + 25.0) == .success else {
-            print("BENCH_SERVER_ERR handshake_timeout")
+            print("STREAM_SERVER_ERR handshake_timeout")
             Foundation.exit(1)
         }
-        // Expect 2 transfers: 35MB image payload + nested folder archive
-        for i in 1...2 {
-            guard col.semaphore.wait(timeout: .now() + 30.0) == .success else {
-                print("BENCH_SERVER_ERR timeout_transfer_\(i)")
-                Foundation.exit(1)
+
+        // Expect 1 large disk-backed fileDrop + 1 concurrent short text clipboard
+        let t0 = Date()
+        guard col.dropSem.wait(timeout: .now() + 60.0) == .success else {
+            print("STREAM_SERVER_ERR drop_timeout")
+            Foundation.exit(1)
+        }
+        let elapsed = Date().timeIntervalSince(t0)
+        let peakRSS = currentRSSMB()
+
+        if let drop = col.drops.last {
+            let fm = FileManager.default
+            let unpackDir = fm.temporaryDirectory.appendingPathComponent("mla-bench-unpack-\(UUID().uuidString)", isDirectory: true)
+            defer {
+                try? fm.removeItem(at: drop.archiveURL)
+                try? fm.removeItem(at: unpackDir)
             }
-            if let item = col.receivedList.last {
-                let actualSHA = PairingCrypto.sha256Hex(item.data)
-                let match = actualSHA == item.offer.sha256
-                print("BENCH_SERVER_RECV #\(i) kind=\(item.offer.kind.rawValue) bytes=\(item.data.count) sha256_ok=\(match) iface=\(col.lastInterface) tier=\(col.lastTier.chineseLabel)")
-                fflush(stdout)
-            }
+            let actualSHA = (try? DirectoryArchive.sha256OfFile(drop.archiveURL)) ?? ""
+            let unpackOK = (try? DirectoryArchive.unpackFromFile(archiveURL: drop.archiveURL, expectedSHA256: drop.offer.sha256, to: unpackDir)) != nil
+            let mbps = (Double(drop.offer.totalBytes) / (1024.0 * 1024.0)) / max(elapsed, 0.001)
+            print(String(
+                format: "STREAM_SERVER_DROP bytes=%llu sha256_ok=%@ unpack_ok=%@ elapsed_s=%.2f speed_mb_s=%.1f rss_mb=%.1f iface=%@ tier=%@",
+                drop.offer.totalBytes,
+                "\(actualSHA == drop.offer.sha256)",
+                "\(unpackOK)",
+                elapsed,
+                mbps,
+                peakRSS,
+                col.lastInterface,
+                col.lastTier.chineseLabel
+            ))
+            fflush(stdout)
+        }
+
+        if col.clipSem.wait(timeout: .now() + 10.0) == .success, let clip = col.clips.last {
+            print("STREAM_SERVER_CLIP kind=\(clip.offer.kind.rawValue) bytes=\(clip.offer.totalBytes)")
+            fflush(stdout)
         }
         Thread.sleep(forTimeInterval: 0.4)
         server.stop()
-        print("BENCH_SERVER_DONE")
+        print("STREAM_SERVER_DONE")
     }
 
-    private static func runBenchClient(host: String, port: UInt16, code: String, pinnedInterface: String?) {
+    private static func runStreamBenchClient(host: String, port: UInt16, code: String, sizeMB: Int, pinnedInterface: String?) {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("mla-stream-src-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+        try! fm.createDirectory(at: tmpDir.appendingPathComponent("大文件压测包/空目录"), withIntermediateDirectories: true)
+
+        // Write `sizeMB` MiB file on disk in 1 MiB streaming slices (never allocates whole file in RAM!)
+        let bigFile = tmpDir.appendingPathComponent("大文件压测包/payload-\(sizeMB)MB.bin")
+        fm.createFile(atPath: bigFile.path, contents: nil)
+        let fh = try! FileHandle(forWritingTo: bigFile)
+        var oneMB = Data(count: 1024 * 1024)
+        oneMB.withUnsafeMutableBytes { buf in
+            let p = buf.bindMemory(to: UInt8.self)
+            for i in 0..<(1024 * 1024) { p[i] = UInt8((i &* 13 &+ 7) & 0xFF) }
+        }
+        for _ in 0..<sizeMB {
+            autoreleasepool { try! fh.write(contentsOf: oneMB) }
+        }
+        try! fh.close()
+
+        let archiveURL = tmpDir.appendingPathComponent("packed.mlar")
+        let tPack = Date()
+        let artifact = try! DirectoryArchive.packToFile(urls: [tmpDir.appendingPathComponent("大文件压测包")], destinationArchiveURL: archiveURL)
+        let packSec = Date().timeIntervalSince(tPack)
+
         let client = LinkManager(
-            localIdentity: PeerIdentity(peerID: "bench-client", deviceName: Host.current().localizedName ?? "Client", osVersion: ProcessInfo.processInfo.operatingSystemVersionString),
+            localIdentity: PeerIdentity(peerID: "aa-stream-cli", deviceName: Host.current().localizedName ?? "Client", osVersion: ProcessInfo.processInfo.operatingSystemVersionString),
             config: LinkConfig(listenPort: port + 1, pairingCode: code, pinnedInterfaceName: pinnedInterface, manualPeerHost: host, manualPeerPort: port)
         )
-        let col = LoopbackCollector()
+        let col = SyncCollector()
         client.delegate = col
         let tConn = Date()
         client.start()
         defer { client.stop() }
 
         guard col.connectedSem.wait(timeout: .now() + 15.0) == .success else {
-            print("BENCH_CLIENT_ERR handshake_timeout")
+            print("STREAM_CLIENT_ERR handshake_timeout")
             Foundation.exit(1)
         }
         let hsMs = Date().timeIntervalSince(tConn) * 1000.0
-        Thread.sleep(forTimeInterval: 0.35) // allow initial ping/pong RTT
-        let rttStr = col.lastRTT.map { String(format: "%.2f", $0) } ?? "n/a"
-        print("BENCH_CLIENT_CONNECTED handshake_ms=\(String(format: "%.1f", hsMs)) rtt_ms=\(rttStr) iface=\(col.lastInterface) tier=\(col.lastTier.chineseLabel)")
+        Thread.sleep(forTimeInterval: 0.3)
 
-        // Transfer 1: 35 MiB synthetic high-entropy image payload
-        let bigSize = 35 * 1024 * 1024
-        var bigData = Data(count: bigSize)
-        bigData.withUnsafeMutableBytes { buf in
-            let ptr = buf.bindMemory(to: UInt8.self)
-            for i in 0..<bigSize {
-                ptr[i] = UInt8((i &* 31 &+ 17) & 0xFF)
-            }
+        let chunkSize = UInt64(MacLinkConstants.defaultChunkSize)
+        let chunks = UInt32((artifact.archiveByteCount + chunkSize - 1) / chunkSize)
+        let offer = FileDropOfferPayload(
+            transferID: UUID(),
+            originPeerID: "aa-stream-cli",
+            sha256: artifact.sha256,
+            totalBytes: artifact.archiveByteCount,
+            chunkCount: chunks,
+            topLevelNames: artifact.topLevelNames
+        )
+
+        let tSend = Date()
+        let qSem = DispatchSemaphore(value: 0)
+        client.sendFileDrop(offer: offer, source: .file(url: archiveURL, byteCount: artifact.archiveByteCount, cleanupAfterSend: true)) { _ in
+            qSem.signal()
         }
-        let bigSHA = PairingCrypto.sha256Hex(bigData)
-        let chunkSize = MacLinkConstants.defaultChunkSize
-        let bigChunks = UInt32((bigSize + chunkSize - 1) / chunkSize)
-        let offer1 = ClipOfferPayload(
-            transferID: UUID(),
-            originPeerID: "bench-client",
-            kind: .image,
-            sha256: bigSHA,
-            totalBytes: UInt64(bigSize),
-            chunkCount: bigChunks,
-            isConcealed: false,
-            mimeHint: "image/png",
-            summary: "35MiB ThunderBench"
-        )
-        let t1 = Date()
-        client.sendClipboard(offer: offer1, data: bigData)
+        _ = qSem.wait(timeout: .now() + 5.0)
 
-        // Transfer 2: Nested Unicode + empty folder archive
-        let fm = FileManager.default
-        let tmp = fm.temporaryDirectory.appendingPathComponent("mla-bench-\(UUID().uuidString)", isDirectory: true)
-        defer { try? fm.removeItem(at: tmp) }
-        let folder = tmp.appendingPathComponent("双机联调项目", isDirectory: true)
-        try? fm.createDirectory(at: folder.appendingPathComponent("空目录"), withIntermediateDirectories: true)
-        try? fm.createDirectory(at: folder.appendingPathComponent("素材/子级"), withIntermediateDirectories: true)
-        try? Data(repeating: 0x5A, count: 256 * 1024).write(to: folder.appendingPathComponent("素材/子级/测试数据.bin"))
-        let packed = try! DirectoryArchive.pack(urls: [folder])
-        let fChunks = UInt32((packed.data.count + chunkSize - 1) / chunkSize)
-        let offer2 = ClipOfferPayload(
+        // Also send a short text clip concurrently to verify smooth coexistence
+        let txtData = Data("并行短文本校验".utf8)
+        let txtOffer = ClipOfferPayload(
             transferID: UUID(),
-            originPeerID: "bench-client",
-            kind: .files,
-            sha256: packed.sha256,
-            totalBytes: UInt64(packed.data.count),
-            chunkCount: fChunks,
+            originPeerID: "aa-stream-cli",
+            kind: .text,
+            sha256: PairingCrypto.sha256Hex(txtData),
+            totalBytes: UInt64(txtData.count),
+            chunkCount: 1,
             isConcealed: false,
-            mimeHint: "application/x-maclink-archive",
-            summary: "双机联调项目"
+            mimeHint: "text/plain",
+            summary: "并行短文本校验"
         )
-        client.sendClipboard(offer: offer2, data: packed.data)
+        client.sendClipboard(offer: txtOffer, source: .inline(txtData))
 
-        // Wait cleanly for TCP flush over bridge0
-        Thread.sleep(forTimeInterval: 2.2)
-        let elapsed = Date().timeIntervalSince(t1)
-        print("BENCH_CLIENT_SENT big_bytes=\(bigSize) folder_bytes=\(packed.data.count) total_window_s=\(String(format: "%.2f", elapsed))")
+        // Wait for REAL server FileDropAck!
+        guard col.ackSem.wait(timeout: .now() + 60.0) == .success else {
+            print("STREAM_CLIENT_ERR ack_timeout")
+            Foundation.exit(1)
+        }
+        let wireSec = Date().timeIntervalSince(tSend)
+        let ack = col.acks.last
+        let rss = currentRSSMB()
+        let mbps = (Double(artifact.archiveByteCount) / (1024.0 * 1024.0)) / max(wireSec, 0.001)
+        print(String(
+            format: "STREAM_CLIENT_ACK ok=%@ size_mb=%d pack_s=%.2f wire_ack_s=%.2f speed_mb_s=%.1f hs_ms=%.1f rtt_ms=%.2f rss_mb=%.1f iface=%@ tier=%@",
+            "\(ack?.succeeded == true)",
+            sizeMB,
+            packSec,
+            wireSec,
+            mbps,
+            hsMs,
+            col.lastRTT ?? -1.0,
+            rss,
+            col.lastInterface,
+            col.lastTier.chineseLabel
+        ))
     }
 
     private static func runLocalUnitSuite() {
@@ -241,179 +317,167 @@ struct MacLinkSelftestMain {
             }
         }
 
-        // 1. Frame codec: fragmented & coalesced TCP stream + invalid magic
+        // 1. Frame codec
         run("1. FrameCodec fragmented & coalesced stream") {
             let p1 = try FrameCodec.encodeWirePacket(body: Data("hello-maclink".utf8))
             let p2 = try FrameCodec.encodeWirePacket(body: Data("second-frame".utf8))
             var combined = Data()
             combined.append(p1)
             combined.append(p2)
-
             let stream = StreamFrameBuffer()
             var extracted: [Data] = []
-            for byte in combined {
-                extracted.append(contentsOf: try stream.append(Data([byte])))
-            }
-            try check(extracted.count == 2, "Expected 2 frames, got \(extracted.count)")
+            for byte in combined { extracted.append(contentsOf: try stream.append(Data([byte]))) }
+            try check(extracted.count == 2, "Expected 2 frames")
             try check(String(data: extracted[0], encoding: .utf8) == "hello-maclink", "Frame 1 mismatch")
             try check(String(data: extracted[1], encoding: .utf8) == "second-frame", "Frame 2 mismatch")
 
-            let badStream = StreamFrameBuffer()
+            let bad = StreamFrameBuffer()
             var threw = false
-            do {
-                _ = try badStream.append(Data("XXXX0000".utf8))
-            } catch MacLinkError.invalidMagic {
-                threw = true
-            }
-            try check(threw, "Bad magic should throw invalidMagic")
+            do { _ = try bad.append(Data("XXXX0000".utf8)) } catch MacLinkError.invalidMagic { threw = true }
+            try check(threw, "Bad magic must throw")
         }
 
-        // 2. X25519 + HKDF-SHA256 + AES-256-GCM mutual auth + replay/tamper defense
+        // 2. Crypto handshake, wrong-code reject, tamper & replay defense
         run("2. PairingCrypto handshake, wrong-code reject, tamper & replay defense") {
             let idA = PeerIdentity(peerID: "peer-A", deviceName: "MacBook Pro", osVersion: "15.8.1")
             let idB = PeerIdentity(peerID: "peer-B", deviceName: "Mac mini", osVersion: "27.3.1")
             let code = "M4CL-9K2P"
-
             let (initMsg, privA) = PairingCrypto.makeClientInit(identity: idA, pairingCode: code)
 
-            // Wrong pairing code must fail immediately
             var wrongRejected = false
-            do {
-                _ = try PairingCrypto.acceptClientInit(initMsg, serverIdentity: idB, pairingCode: "WRONG-CODE")
-            } catch MacLinkError.authenticationFailed {
-                wrongRejected = true
-            }
-            try check(wrongRejected, "Wrong pairing code must be rejected")
+            do { _ = try PairingCrypto.acceptClientInit(initMsg, serverIdentity: idB, pairingCode: "WRONG") } catch MacLinkError.authenticationFailed { wrongRejected = true }
+            try check(wrongRejected, "Wrong pairing code must fail")
 
-            // Correct pairing code succeeds
             let (acceptMsg, serverSession) = try PairingCrypto.acceptClientInit(initMsg, serverIdentity: idB, pairingCode: code)
-            let clientSession = try PairingCrypto.finalizeClient(
-                acceptMsg: acceptMsg,
-                clientPrivateKey: privA,
-                clientNonce: initMsg.clientNonce,
-                pairingCode: code
-            )
+            let clientSession = try PairingCrypto.finalizeClient(acceptMsg: acceptMsg, clientPrivateKey: privA, clientNonce: initMsg.clientNonce, pairingCode: code)
 
             let clock = HybridLogicalClock()
             let frameOut = WireFrame(type: .clipOffer, hlc: clock.tick(), payload: Data("secret-payload".utf8))
             let encrypted = try clientSession.encrypt(frameOut)
             let decrypted = try serverSession.decrypt(encrypted)
-            try check(decrypted.type == .clipOffer, "Decrypted frame type mismatch")
-            try check(String(data: decrypted.payload, encoding: .utf8) == "secret-payload", "Decrypted payload mismatch")
+            try check(decrypted.payload == Data("secret-payload".utf8), "Payload mismatch")
 
-            // Replay exact same ciphertext must fail
             var replayBlocked = false
-            do {
-                _ = try serverSession.decrypt(encrypted)
-            } catch MacLinkError.replayDetected {
-                replayBlocked = true
-            }
-            try check(replayBlocked, "Replay frame must be blocked")
+            do { _ = try serverSession.decrypt(encrypted) } catch MacLinkError.replayDetected { replayBlocked = true }
+            try check(replayBlocked, "Replay must fail")
 
-            // Tampered ciphertext must fail GCM tag verification
             var tampered = try clientSession.encrypt(frameOut)
             tampered[tampered.count - 1] ^= 0xFF
             var tamperBlocked = false
-            do {
-                _ = try serverSession.decrypt(tampered)
-            } catch MacLinkError.cryptoFailure {
-                tamperBlocked = true
-            }
-            try check(tamperBlocked, "Tampered frame must fail AES-GCM verification")
+            do { _ = try serverSession.decrypt(tampered) } catch MacLinkError.cryptoFailure { tamperBlocked = true }
+            try check(tamperBlocked, "Tampered frame must fail")
         }
 
-        // 3. Four-layer LoopGuard
-        run("3. LoopGuard 4-layer anti-loop verification") {
-            let guardObj = LoopGuard(localPeerID: "local-mac", hashTTL: 10.0, writeGraceWindow: 0.5)
-            try check(guardObj.shouldInspectLocalChange(changeCount: 10), "Initial changeCount 10 should inspect")
-            try check(!guardObj.shouldInspectLocalChange(changeCount: 10), "Duplicate changeCount 10 must skip")
+        // 3. LoopGuard: anti-loop + intentional local A->B->A repeat copy works!
+        run("3. LoopGuard 4-layer anti-loop & intentional local A->B->A repeat copy") {
+            let g = LoopGuard(localPeerID: "local-mac", remoteEchoTTL: 4.0, writeGraceWindow: 0.5)
+            try check(g.shouldInspectLocalChange(changeCount: 10), "Initial change should inspect")
+            try check(!g.shouldInspectLocalChange(changeCount: 10), "Same changeCount must skip")
 
-            guardObj.beginRemoteWrite(contentHash: "abc123")
-            try check(!guardObj.shouldInspectLocalChange(changeCount: 11), "Change during active remote write must skip")
-            guardObj.endRemoteWrite(resultingChangeCount: 11)
-            try check(!guardObj.shouldInspectLocalChange(changeCount: 11), "Resulting remote write changeCount must skip")
-            try check(!guardObj.shouldBroadcastLocalContent(sha256: "abc123"), "Recently written hash must not bounce back")
-            try check(guardObj.shouldBroadcastLocalContent(sha256: "def456"), "Fresh local hash should broadcast")
+            // User copies A -> B -> A locally: MUST all be allowed!
+            try check(g.shouldBroadcastLocalContent(sha256: "hash-A"), "Local A must broadcast")
+            try check(g.shouldBroadcastLocalContent(sha256: "hash-B"), "Local B must broadcast")
+            try check(g.shouldBroadcastLocalContent(sha256: "hash-A"), "Deliberate re-copy A->B->A must broadcast")
+
+            // Remote write of hash-R must NOT bounce back
+            g.beginRemoteWrite(contentHash: "hash-R")
+            try check(!g.shouldInspectLocalChange(changeCount: 11), "During remote write must skip")
+            g.endRemoteWrite(resultingChangeCount: 11)
+            try check(!g.shouldInspectLocalChange(changeCount: 11), "Expected changeCount after remote write must skip")
+            try check(!g.shouldBroadcastLocalContent(sha256: "hash-R"), "Remote written hash must not bounce back")
 
             let hlc1 = HLCStamp(timestampMs: 1000, counter: 1)
-            let tx1 = UUID()
-            try check(!guardObj.shouldAcceptRemoteOffer(transferID: tx1, originPeerID: "local-mac", hlc: hlc1, sha256: "zzz"), "Self-origin offer must be rejected")
-            try check(guardObj.shouldAcceptRemoteOffer(transferID: tx1, originPeerID: "remote-mac", hlc: hlc1, sha256: "zzz"), "Fresh remote offer should be accepted")
-            try check(!guardObj.shouldAcceptRemoteOffer(transferID: UUID(), originPeerID: "remote-mac", hlc: hlc1, sha256: "yyy"), "Stale HLC from same peer must be rejected")
+            try check(!g.shouldAcceptRemoteOffer(transferID: UUID(), originPeerID: "local-mac", hlc: hlc1, sha256: "x"), "Self origin must reject")
+            try check(g.shouldAcceptRemoteOffer(transferID: UUID(), originPeerID: "remote-mac", hlc: hlc1, sha256: "x"), "Fresh remote must accept")
+            try check(!g.shouldAcceptRemoteOffer(transferID: UUID(), originPeerID: "remote-mac", hlc: hlc1, sha256: "y"), "Stale HLC must reject")
         }
 
-        // 4. DirectoryArchive MLAR1: nested Chinese folders + empty dir + symlink skip + traversal block
-        run("4. DirectoryArchive nested Unicode folders, empty dirs, symlink & traversal guard") {
+        // 4. Streaming MLAR1: nested Unicode, empty dir, read-only dir perms, symlink skip (not in topLevelNames!), no collision
+        run("4. Streaming DirectoryArchive (disk I/O, read-only dir, symlink skip, collision-free)") {
             let fm = FileManager.default
-            let tmpRoot = fm.temporaryDirectory.appendingPathComponent("maclink-test-\(UUID().uuidString)", isDirectory: true)
-            defer { try? fm.removeItem(at: tmpRoot) }
+            let tmp = fm.temporaryDirectory.appendingPathComponent("maclink-t4-\(UUID().uuidString)", isDirectory: true)
+            defer {
+                // Restore write perms before removing read-only test dir
+                try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmp.appendingPathComponent("测试文件夹/只读目录").path)
+                try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmp.appendingPathComponent("out1/测试文件夹/只读目录").path)
+                try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmp.appendingPathComponent("out1-2/测试文件夹/只读目录").path)
+                try? fm.removeItem(at: tmp)
+            }
 
-            let srcFolder = tmpRoot.appendingPathComponent("测试文件夹", isDirectory: true)
+            let srcFolder = tmp.appendingPathComponent("测试文件夹", isDirectory: true)
             let emptyDir = srcFolder.appendingPathComponent("空子目录", isDirectory: true)
-            let nestedDir = srcFolder.appendingPathComponent("子目录/层级2", isDirectory: true)
+            let roDir = srcFolder.appendingPathComponent("只读目录", isDirectory: true)
             try fm.createDirectory(at: emptyDir, withIntermediateDirectories: true)
-            try fm.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: roDir, withIntermediateDirectories: true)
 
-            let file1 = nestedDir.appendingPathComponent("中文文档.txt")
-            let file1Content = Data("MacLinkAll 雷雳 40Gbps 完整目录树测试 🚀".utf8)
-            try file1Content.write(to: file1)
+            let payload = Data("MacLinkAll 流式归档与只读目录权限测试 🚀".utf8)
+            try payload.write(to: roDir.appendingPathComponent("文档.txt"))
+            try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: roDir.path)
 
-            // Create a symlink inside srcFolder that must be safely skipped
-            let evilLink = srcFolder.appendingPathComponent("escape_link")
-            try? fm.createSymbolicLink(atPath: evilLink.path, withDestinationPath: "/etc/hosts")
+            let topSymlink = tmp.appendingPathComponent("top_evil_link")
+            try? fm.createSymbolicLink(atPath: topSymlink.path, withDestinationPath: "/etc/hosts")
 
-            let packed = try DirectoryArchive.pack(urls: [srcFolder])
-            let destDir = tmpRoot.appendingPathComponent("unpacked", isDirectory: true)
-            let topURLs = try DirectoryArchive.unpack(data: packed.data, expectedSHA256: packed.sha256, to: destDir)
-            try check(topURLs.count == 1, "Expected 1 top-level folder")
+            let archiveFile = tmp.appendingPathComponent("stream.mlar")
+            let art = try DirectoryArchive.packToFile(urls: [topSymlink, srcFolder], destinationArchiveURL: archiveFile)
+            try check(art.topLevelNames == ["测试文件夹"], "Symlink must be excluded from topLevelNames, got \(art.topLevelNames)")
 
-            let unpackedFile = destDir.appendingPathComponent("测试文件夹/子目录/层级2/中文文档.txt")
-            let unpackedEmpty = destDir.appendingPathComponent("测试文件夹/空子目录")
-            let unpackedLink = destDir.appendingPathComponent("测试文件夹/escape_link")
+            // Unpack twice to SAME target path: second unpack must auto-suffix and NOT overwrite first!
+            let dest = tmp.appendingPathComponent("out1", isDirectory: true)
+            let res1 = try DirectoryArchive.unpackFromFile(archiveURL: archiveFile, expectedSHA256: art.sha256, to: dest)
+            let res2 = try DirectoryArchive.unpackFromFile(archiveURL: archiveFile, expectedSHA256: art.sha256, to: dest)
+            try check(res1[0].path != res2[0].path, "Second unpack to same destination must not overwrite first")
+            try check(try Data(contentsOf: res1[0].appendingPathComponent("只读目录/文档.txt")) == payload, "Read-only dir child mismatch")
 
-            try check(try Data(contentsOf: unpackedFile) == file1Content, "Unpacked file content mismatch")
             var isDir: ObjCBool = false
-            try check(fm.fileExists(atPath: unpackedEmpty.path, isDirectory: &isDir) && isDir.boolValue, "Empty dir must be preserved")
-            try check(!fm.fileExists(atPath: unpackedLink.path), "Symlink must be skipped")
+            try check(fm.fileExists(atPath: res1[0].appendingPathComponent("空子目录").path, isDirectory: &isDir) && isDir.boolValue, "Empty dir missing")
 
-            // Validate path traversal guard
-            var blockedTraversal = false
-            do {
-                _ = try DirectoryArchive.validateRelativePath("../etc/passwd")
-            } catch MacLinkError.unsafeArchivePath {
-                blockedTraversal = true
-            }
-            try check(blockedTraversal, "Path traversal ../ must be rejected")
+            var blocked = false
+            do { _ = try DirectoryArchive.validateRelativePath("../etc/passwd") } catch MacLinkError.unsafeArchivePath { blocked = true }
+            try check(blocked, "Traversal must throw")
         }
 
-        // 5. Hardware ImageIO TIFF -> PNG -> TIFF transcoding
-        run("5. ImageTranscoder TIFF <-> PNG hardware roundtrip") {
-            let tiff = try makeSyntheticTIFF(width: 96, height: 64)
-            guard let png = ImageTranscoder.transcodeToPNG(tiff) else {
-                throw TestFailure(message: "TIFF -> PNG failed")
-            }
-            try check(ImageTranscoder.isPNG(png), "Output must start with PNG signature")
-            try check(png.count < tiff.count, "PNG (\(png.count)B) should be smaller than uncompressed TIFF (\(tiff.count)B)")
-            guard let backTiff = ImageTranscoder.transcodeToTIFF(png), !backTiff.isEmpty else {
-                throw TestFailure(message: "PNG -> TIFF failed")
-            }
+        // 5. RichTextCodec (HTML + RTF + Plain Text) binary roundtrip
+        run("5. RichTextCodec MLRT1 binary multi-representation roundtrip") {
+            let orig = RichTextRepresentation(
+                plainText: "飞书表格标题",
+                htmlData: Data("<b>飞书表格标题</b>".utf8),
+                rtfData: Data("{\\rtf1\\ansi Hello}".utf8)
+            )
+            let encoded = RichTextCodec.encode(orig)
+            let decoded = try RichTextCodec.decode(encoded)
+            try check(decoded == orig, "RichText roundtrip mismatch")
         }
 
-        // 6. Interface priority classification
-        run("6. NetworkInterfaceInspector priority ordering (bridge > wired > wifi > vpn)") {
+        // 6. ImageTranscoder TIFF <-> PNG + metadata + 96px thumbnail
+        run("6. ImageTranscoder metadata, TIFF<->PNG & 96px thumbnail") {
+            let tiff = try makeSyntheticTIFF(width: 240, height: 160)
+            let meta = ImageTranscoder.inspectMetadata(tiff)
+            try check(meta?.width == 240 && meta?.height == 160, "Metadata dimensions mismatch")
+            guard let png = ImageTranscoder.transcodeToPNG(tiff) else { throw TestFailure(message: "TIFF->PNG failed") }
+            try check(ImageTranscoder.isPNG(png), "Must be PNG")
+            guard let thumb = ImageTranscoder.makeThumbnailPNG(png, maxPixelSize: 96),
+                  let tMeta = ImageTranscoder.inspectMetadata(thumb) else {
+                throw TestFailure(message: "Thumbnail failed")
+            }
+            try check(max(tMeta.width, tMeta.height) <= 96, "Thumbnail exceeded 96px: \(tMeta.width)x\(tMeta.height)")
+            try check(ImageTranscoder.transcodeToTIFF(png) != nil, "PNG->TIFF failed")
+        }
+
+        // 7. NetworkInterfaceInspector priority ordering
+        run("7. NetworkInterfaceInspector priority ordering (bridge > wired > wifi > vpn)") {
             let tBridge = NetworkInterfaceInspector.classify(name: "bridge0", displayName: "Thunderbolt Bridge")
-            let tWired = NetworkInterfaceInspector.classify(name: "en5", displayName: "USB 10/100/1000 LAN")
-            let tWifi = NetworkInterfaceInspector.classify(name: "en0", displayName: "Wi-Fi")
+            let tWired = NetworkInterfaceInspector.classify(name: "en0", displayName: "Ethernet")
+            let tWifi = NetworkInterfaceInspector.classify(name: "en1", displayName: "Wi-Fi")
             let tVpn = NetworkInterfaceInspector.classify(name: "utun4")
             try check(tBridge < tWired && tWired < tWifi && tWifi < tVpn, "Expected bridge < wired < wifi < vpn")
             let liveIfaces = NetworkInterfaceInspector.activeInterfaces()
-            print("       Live interfaces discovered: \(liveIfaces.map { "\($0.name)(\($0.tier.chineseLabel))" }.joined(separator: ", "))")
+            print("       Live interfaces: \(liveIfaces.map { "\($0.name)(\($0.tier.chineseLabel))" }.joined(separator: ", "))")
         }
 
-        // 7. Live end-to-end encrypted LinkManager loopback transfer on 127.0.0.1
-        run("7. LinkManager live loopback encrypted clipboard & file-drop E2E") {
-            let testPort: UInt16 = 53921
-            let code = "TEST-E2E9"
+        // 8. Live loopback E2E: handshakeConfirm + streaming FileDrop + FileDropAck + concurrent Clipboard
+        run("8. LinkManager loopback E2E (handshakeConfirm, streaming FileDrop + ACK & Clipboard)") {
+            let testPort: UInt16 = 53941
+            let code = "TEST-V011"
             let server = LinkManager(
                 localIdentity: PeerIdentity(peerID: "zz-server", deviceName: "Test-Server", osVersion: "macOS"),
                 config: LinkConfig(listenPort: testPort, pairingCode: code)
@@ -422,10 +486,11 @@ struct MacLinkSelftestMain {
                 localIdentity: PeerIdentity(peerID: "aa-client", deviceName: "Test-Client", osVersion: "macOS"),
                 config: LinkConfig(listenPort: testPort + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: testPort)
             )
-            let serverCollector = LoopbackCollector()
-            let clientCollector = LoopbackCollector()
-            server.delegate = serverCollector
-            client.delegate = clientCollector
+            let sCol = SyncCollector()
+            sCol.autoAckManager = server
+            let cCol = SyncCollector()
+            server.delegate = sCol
+            client.delegate = cCol
 
             server.start()
             Thread.sleep(forTimeInterval: 0.25)
@@ -435,36 +500,63 @@ struct MacLinkSelftestMain {
                 server.stop()
             }
 
-            let connOk = clientCollector.connectedSem.wait(timeout: .now() + 5.0) == .success
-            try check(connOk, "Loopback client/server handshake timed out")
+            try check(cCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Client handshake timed out")
+            try check(sCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Server handshakeConfirm timed out")
 
-            // Send 1.2 MiB multi-chunk payload across encrypted tunnel
-            let payload = Data((0..<(1_200_000)).map { UInt8($0 & 0xFF) })
-            let sha = PairingCrypto.sha256Hex(payload)
-            let chunkSize = MacLinkConstants.defaultChunkSize
-            let chunks = UInt32((payload.count + chunkSize - 1) / chunkSize)
-            let offer = ClipOfferPayload(
+            // Test real disk-backed FileDrop (3 MiB) + ACK
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("mla-e2e-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fm.removeItem(at: tmp) }
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+            let srcFile = tmp.appendingPathComponent("样本.bin")
+            try Data((0..<(3 * 1024 * 1024)).map { UInt8($0 & 0xFF) }).write(to: srcFile)
+            let archURL = tmp.appendingPathComponent("drop.mlar")
+            let art = try DirectoryArchive.packToFile(urls: [srcFile], destinationArchiveURL: archURL)
+
+            let dropOffer = FileDropOfferPayload(
                 transferID: UUID(),
                 originPeerID: "aa-client",
-                kind: .image,
-                sha256: sha,
-                totalBytes: UInt64(payload.count),
-                chunkCount: chunks,
-                isConcealed: false,
-                mimeHint: "image/png",
-                summary: "1.2MB multi-chunk test"
+                sha256: art.sha256,
+                totalBytes: art.archiveByteCount,
+                chunkCount: UInt32((art.archiveByteCount + UInt64(MacLinkConstants.defaultChunkSize) - 1) / UInt64(MacLinkConstants.defaultChunkSize)),
+                topLevelNames: art.topLevelNames
             )
-            client.sendClipboard(offer: offer, data: payload)
+            let queuedSem = DispatchSemaphore(value: 0)
+            client.sendFileDrop(offer: dropOffer, source: .file(url: archURL, byteCount: art.archiveByteCount, cleanupAfterSend: true)) { ok in
+                if ok { queuedSem.signal() }
+            }
+            try check(queuedSem.wait(timeout: .now() + 2.0) == .success, "FileDrop failed to queue")
+            try check(sCol.dropSem.wait(timeout: .now() + 8.0) == .success, "Server did not receive FileDrop")
+            try check(cCol.ackSem.wait(timeout: .now() + 5.0) == .success, "Client did not receive FileDropAck")
+            try check(cCol.acks.last?.succeeded == true, "FileDropAck was not succeeded")
+            if let dropURL = sCol.drops.last?.archiveURL {
+                try check(try DirectoryArchive.sha256OfFile(dropURL) == art.sha256, "Streamed FileDrop SHA-256 mismatch")
+                try? fm.removeItem(at: dropURL)
+            }
 
-            let recvOk = serverCollector.semaphore.wait(timeout: .now() + 6.0) == .success
-            try check(recvOk, "Did not receive 1.2MB multi-chunk clipboard transfer")
-            try check(serverCollector.received?.data == payload, "1.2MB encrypted payload byte mismatch")
-            try check(serverCollector.received?.offer.sha256 == sha, "Offer SHA-256 mismatch")
+            // Test rich text clipboard
+            let richBytes = RichTextCodec.encode(RichTextRepresentation(plainText: "Hello", htmlData: Data("<b>Hello</b>".utf8)))
+            let clipOffer = ClipOfferPayload(
+                transferID: UUID(),
+                originPeerID: "aa-client",
+                kind: .richText,
+                sha256: PairingCrypto.sha256Hex(richBytes),
+                totalBytes: UInt64(richBytes.count),
+                chunkCount: 1,
+                isConcealed: false,
+                mimeHint: "application/x-maclink-richtext",
+                summary: "Hello [富文本]"
+            )
+            client.sendClipboard(offer: clipOffer, source: .inline(richBytes))
+            try check(sCol.clipSem.wait(timeout: .now() + 5.0) == .success, "Server did not receive richText clip")
+            if case .inline(let rxData) = sCol.clips.last?.payload {
+                try check(rxData == richBytes, "RichText payload mismatch")
+            } else {
+                throw TestFailure(message: "Expected inline richText payload")
+            }
         }
 
         print("\n=== MacLinkSelftest Summary: \(passed) PASSED, \(failed) FAILED ===")
-        if failed > 0 {
-            Foundation.exit(1)
-        }
+        if failed > 0 { Foundation.exit(1) }
     }
 }

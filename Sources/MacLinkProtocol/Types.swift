@@ -8,13 +8,21 @@ public enum MacLinkConstants {
     public static let protocolVersion: UInt16 = 1
     public static let frameMagic: [UInt8] = [0x4D, 0x4C, 0x41, 0x31] // "MLA1"
     public static let archiveMagic: [UInt8] = [0x4D, 0x4C, 0x41, 0x52, 0x31] // "MLAR1"
+    public static let richTextMagic: [UInt8] = [0x4D, 0x4C, 0x52, 0x54, 0x31] // "MLRT1"
     public static let bonjourServiceType = "_maclinkall._tcp"
     public static let defaultPort: UInt16 = 52891
     public static let maxFrameBodySize: Int = 16 * 1024 * 1024 // 16 MiB
     public static let defaultChunkSize: Int = 512 * 1024 // 512 KiB
+    public static let streamingBufferSize: Int = 256 * 1024 // 256 KiB disk I/O slice
+    public static let maxTextBytes: UInt64 = 16 * 1024 * 1024 // 16 MiB
     public static let defaultMaxImageBytes: Int = 64 * 1024 * 1024 // 64 MiB
-    public static let defaultMaxArchiveBytes: UInt64 = 2 * 1024 * 1024 * 1024 // 2 GiB
+    public static let defaultMaxArchivePayloadBytes: UInt64 = 2 * 1024 * 1024 * 1024 // 2 GiB file payload
+    public static let archiveHeaderOverheadAllowance: UInt64 = 64 * 1024 * 1024 // 64 MiB metadata overhead
+    public static let maxArchiveWireBytes: UInt64 = defaultMaxArchivePayloadBytes + archiveHeaderOverheadAllowance
     public static let maxArchiveEntries: Int = 50_000
+    public static let maxArchivePathLength: Int = 1024
+    public static let maxArchiveDirectoryDepth: Int = 64
+    public static let maxInFlightChunks: Int = 4 // 2 MiB send window
 }
 
 public enum MacLinkError: Error, LocalizedError, Sendable {
@@ -22,15 +30,19 @@ public enum MacLinkError: Error, LocalizedError, Sendable {
     case frameTooLarge(Int)
     case truncatedFrame
     case unknownFrameType(UInt8)
+    case unsupportedProtocolVersion(UInt16)
     case invalidPayload(String)
     case authenticationFailed
     case replayDetected(received: UInt64, expectedGreaterThan: UInt64)
     case cryptoFailure(String)
     case unsafeArchivePath(String)
     case archiveTooLarge(UInt64)
+    case insufficientDiskSpace(required: UInt64, available: UInt64)
+    case sourceFileChanged(String)
     case checksumMismatch(expected: String, actual: String)
     case ioFailure(String)
     case notConnected
+    case cancelled
 
     public var errorDescription: String? {
         switch self {
@@ -42,6 +54,8 @@ public enum MacLinkError: Error, LocalizedError, Sendable {
             return "Frame payload is truncated"
         case .unknownFrameType(let raw):
             return "Unknown frame type: 0x\(String(raw, radix: 16))"
+        case .unsupportedProtocolVersion(let v):
+            return "Unsupported protocol version: \(v) (expected \(MacLinkConstants.protocolVersion))"
         case .invalidPayload(let detail):
             return "Invalid payload: \(detail)"
         case .authenticationFailed:
@@ -54,12 +68,18 @@ public enum MacLinkError: Error, LocalizedError, Sendable {
             return "Rejected unsafe archive path: \(path)"
         case .archiveTooLarge(let bytes):
             return "Archive exceeds maximum allowed size (\(bytes) bytes)"
+        case .insufficientDiskSpace(let req, let avail):
+            return "Insufficient disk space (need \(req) bytes, available \(avail) bytes)"
+        case .sourceFileChanged(let name):
+            return "Source file changed while reading: \(name)"
         case .checksumMismatch(let expected, let actual):
             return "SHA-256 mismatch (expected \(expected.prefix(12)), got \(actual.prefix(12)))"
         case .ioFailure(let detail):
             return "I/O error: \(detail)"
         case .notConnected:
             return "No active peer connection"
+        case .cancelled:
+            return "Transfer cancelled"
         }
     }
 }
@@ -67,11 +87,14 @@ public enum MacLinkError: Error, LocalizedError, Sendable {
 public enum FrameType: UInt8, Codable, Sendable {
     case handshakeInit = 0x01
     case handshakeAccept = 0x02
+    case handshakeConfirm = 0x03
     case ping = 0x10
     case pong = 0x11
     case clipOffer = 0x20
     case clipChunk = 0x21
     case clipCommit = 0x22
+    case windowCredit = 0x23
+    case transferCancel = 0x24
     case fileDropOffer = 0x30
     case fileDropAck = 0x31
     case peerStatus = 0x40
@@ -193,8 +216,47 @@ public enum LinkTier: Int, Codable, Comparable, Sendable, CaseIterable {
 
 public enum ClipboardKind: String, Codable, Sendable {
     case text
+    case richText
     case image
     case files
+}
+
+/// Transfer payload source: keeps large archives strictly disk-backed (zero whole-archive RAM copies).
+public enum TransferSource: Sendable {
+    case inline(Data)
+    case file(url: URL, byteCount: UInt64, cleanupAfterSend: Bool)
+
+    public var byteCount: UInt64 {
+        switch self {
+        case .inline(let d): return UInt64(d.count)
+        case .file(_, let count, _): return count
+        }
+    }
+}
+
+public struct ArchiveArtifact: Sendable {
+    public let fileURL: URL
+    public let archiveByteCount: UInt64
+    public let payloadByteCount: UInt64
+    public let sha256: String
+    public let entryCount: Int
+    public let topLevelNames: [String]
+
+    public init(
+        fileURL: URL,
+        archiveByteCount: UInt64,
+        payloadByteCount: UInt64,
+        sha256: String,
+        entryCount: Int,
+        topLevelNames: [String]
+    ) {
+        self.fileURL = fileURL
+        self.archiveByteCount = archiveByteCount
+        self.payloadByteCount = payloadByteCount
+        self.sha256 = sha256
+        self.entryCount = entryCount
+        self.topLevelNames = topLevelNames
+    }
 }
 
 public struct WireFrame: Sendable {
@@ -211,6 +273,16 @@ public struct WireFrame: Sendable {
     }
 }
 
+public struct HandshakeConfirmPayload: Codable, Sendable {
+    public let peerID: String
+    public let protocolVersion: UInt16
+
+    public init(peerID: String, protocolVersion: UInt16 = MacLinkConstants.protocolVersion) {
+        self.peerID = peerID
+        self.protocolVersion = protocolVersion
+    }
+}
+
 public struct PingPayload: Codable, Sendable {
     public let seq: UInt64
     public let sentAtNanos: UInt64
@@ -218,6 +290,28 @@ public struct PingPayload: Codable, Sendable {
     public init(seq: UInt64, sentAtNanos: UInt64) {
         self.seq = seq
         self.sentAtNanos = sentAtNanos
+    }
+}
+
+public struct WindowCreditPayload: Codable, Sendable {
+    public let transferID: UUID
+    public let nextExpectedChunk: UInt32
+    public let creditChunks: UInt32
+
+    public init(transferID: UUID, nextExpectedChunk: UInt32, creditChunks: UInt32) {
+        self.transferID = transferID
+        self.nextExpectedChunk = nextExpectedChunk
+        self.creditChunks = creditChunks
+    }
+}
+
+public struct TransferCancelPayload: Codable, Sendable {
+    public let transferID: UUID
+    public let reason: String
+
+    public init(transferID: UUID, reason: String) {
+        self.transferID = transferID
+        self.reason = reason
     }
 }
 

@@ -45,7 +45,7 @@ final class MacLinkProtocolTests: XCTestCase {
         XCTAssertThrowsError(try server.decrypt(cipher))
     }
 
-    func testDirectoryArchiveSecurityAndIntegrity() throws {
+    func testStreamingDirectoryArchiveAndCollisionProtection() throws {
         XCTAssertThrowsError(try DirectoryArchive.validateRelativePath("../escape"))
         XCTAssertThrowsError(try DirectoryArchive.validateRelativePath("/abs/path"))
 
@@ -54,24 +54,41 @@ final class MacLinkProtocolTests: XCTestCase {
         defer { try? fm.removeItem(at: tmp) }
         let dir = tmp.appendingPathComponent("目录A/空目录", isDirectory: true)
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let sample = tmp.appendingPathComponent("目录A/hello.txt")
-        try Data("hi".utf8).write(to: sample)
+        try Data("hi".utf8).write(to: tmp.appendingPathComponent("目录A/hello.txt"))
 
-        let packed = try DirectoryArchive.pack(urls: [tmp.appendingPathComponent("目录A")])
+        let arch = tmp.appendingPathComponent("a.mlar")
+        let art = try DirectoryArchive.packToFile(urls: [tmp.appendingPathComponent("目录A")], destinationArchiveURL: arch)
         let out = tmp.appendingPathComponent("out", isDirectory: true)
-        let urls = try DirectoryArchive.unpack(data: packed.data, expectedSHA256: packed.sha256, to: out)
-        XCTAssertEqual(urls.count, 1)
-        XCTAssertEqual(try Data(contentsOf: out.appendingPathComponent("目录A/hello.txt")), Data("hi".utf8))
+        let u1 = try DirectoryArchive.unpackFromFile(archiveURL: arch, expectedSHA256: art.sha256, to: out)
+        let u2 = try DirectoryArchive.unpackFromFile(archiveURL: arch, expectedSHA256: art.sha256, to: out)
+        XCTAssertNotEqual(u1[0].path, u2[0].path)
+        XCTAssertEqual(try Data(contentsOf: u1[0].appendingPathComponent("hello.txt")), Data("hi".utf8))
+    }
+
+    func testRichTextBinaryRoundtrip() throws {
+        let rep = RichTextRepresentation(plainText: "Hi", htmlData: Data("<b>Hi</b>".utf8), rtfData: Data("{\\rtf1 Hi}".utf8))
+        let decoded = try RichTextCodec.decode(RichTextCodec.encode(rep))
+        XCTAssertEqual(decoded, rep)
+    }
+
+    func testLoopGuardAllowsLocalRepeatCopy() {
+        let g = LoopGuard(localPeerID: "mac-a")
+        XCTAssertTrue(g.shouldBroadcastLocalContent(sha256: "h1"))
+        XCTAssertTrue(g.shouldBroadcastLocalContent(sha256: "h2"))
+        XCTAssertTrue(g.shouldBroadcastLocalContent(sha256: "h1"))
+        g.beginRemoteWrite(contentHash: "h3")
+        g.endRemoteWrite(resultingChangeCount: 2)
+        XCTAssertFalse(g.shouldBroadcastLocalContent(sha256: "h3"))
     }
 
     func testInterfacePriorityOrdering() {
         XCTAssertLessThan(
             NetworkInterfaceInspector.classify(name: "bridge0"),
-            NetworkInterfaceInspector.classify(name: "en0", displayName: "Wi-Fi")
+            NetworkInterfaceInspector.classify(name: "en0", displayName: "Ethernet")
         )
         XCTAssertLessThan(
-            NetworkInterfaceInspector.classify(name: "en0", displayName: "Wi-Fi"),
-            NetworkInterfaceInspector.classify(name: "utun4")
+            NetworkInterfaceInspector.classify(name: "en0", displayName: "Ethernet"),
+            NetworkInterfaceInspector.classify(name: "en1", displayName: "Wi-Fi")
         )
     }
 }

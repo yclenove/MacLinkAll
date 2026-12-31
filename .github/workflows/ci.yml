@@ -19,8 +19,13 @@ jobs:
       - name: Run zero-dependency selftest
         run: swift run MacLinkSelftest
 
-      - name: Run XCTest / Swift Testing suite
+      - name: Run XCTest suite
         run: swift test
 
-      - name: Build Release App Bundle
-        run: ./scripts/bundle.sh --no-sign
+      - name: Build Universal Release App Bundle (arm64 + x86_64)
+        run: bash ./scripts/bundle.sh --universal-build --no-sign
+
+      - name: Verify Universal Mach-O architectures
+        run: |
+          lipo -info dist/MacLinkAll.app/Contents/MacOS/MacLinkAll | grep -q "arm64"
+          lipo -info dist/MacLinkAll.app/Contents/MacOS/MacLinkAll | grep -q "x86_64"

@@ -22,7 +22,8 @@ Thumbs.db
 .vscode/
 .idea/
 
-# Local certs & secrets (never commit)
+# Local certs, agent state & secrets (never commit)
+.handoff-mem/
 *.p12
 *.cer
 *.pem

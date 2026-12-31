@@ -6,9 +6,8 @@ import AppKit
 import MacLinkNetwork
 import SwiftUI
 
-/// Transparent overlay on the status bar button that intercepts Finder Drag & Drop
-/// while passing regular clicks straight through to toggle the popover.
 private final class StatusItemDropOverlayView: NSView {
+    var canAcceptDrop: (() -> Bool)?
     var onFilesDropped: (([URL]) -> Void)?
     var onClicked: (() -> Void)?
     var onDragStateChanged: ((Bool) -> Void)?
@@ -28,11 +27,12 @@ private final class StatusItemDropOverlayView: NSView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        if hasFileURLs(sender) {
-            onDragStateChanged?(true)
-            return .copy
+        // S2 fix: reject Finder drop visually when offline instead of falsely accepting
+        guard canAcceptDrop?() == true, hasFileURLs(sender) else {
+            return []
         }
-        return []
+        onDragStateChanged?(true)
+        return .copy
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
@@ -41,6 +41,7 @@ private final class StatusItemDropOverlayView: NSView {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         onDragStateChanged?(false)
+        guard canAcceptDrop?() == true else { return false }
         let urls = extractURLs(sender)
         guard !urls.isEmpty else { return false }
         onFilesDropped?(urls)
@@ -74,7 +75,7 @@ final class StatusBarController {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         self.popover = NSPopover()
 
-        popover.contentSize = NSSize(width: 372, height: 520)
+        popover.contentSize = NSSize(width: 382, height: 550)
         popover.behavior = .transient
         popover.animates = true
         popover.contentViewController = NSHostingController(rootView: MenuPopoverView(controller: controller))
@@ -89,10 +90,13 @@ final class StatusBarController {
 
     private func setupStatusButton() {
         guard let button = statusItem.button else { return }
-        button.toolTip = "MacLinkAll — 点击打开面板，或直接拖入文件直传对端"
+        button.toolTip = "MacLinkAll — 点击打开面板，已连接时可直接拖入文件直传对端"
 
         let overlay = StatusItemDropOverlayView(frame: button.bounds)
         overlay.autoresizingMask = [.width, .height]
+        overlay.canAcceptDrop = { [weak self] in
+            self?.controller.isConnected == true
+        }
         overlay.onClicked = { [weak self] in
             self?.togglePopover()
         }
@@ -112,7 +116,7 @@ final class StatusBarController {
             popover.performClose(nil)
             stopOutsideMonitor()
         } else {
-            controller.refreshSystemState()
+            controller.refreshSystemStateAsync()
             NSApp.activate(ignoringOtherApps: true)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
             startOutsideMonitor()
@@ -153,7 +157,7 @@ final class StatusBarController {
         }
 
         let size = NSSize(width: 22, height: 18)
-        let composed = NSImage(size: size, flipped: false) { rect in
+        let composed = NSImage(size: size, flipped: false) { _ in
             if let base = NSImage(systemSymbolName: symbolName, accessibilityDescription: "MacLinkAll") {
                 let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
                 let styled = base.withSymbolConfiguration(config) ?? base
@@ -170,12 +174,11 @@ final class StatusBarController {
     }
 
     private static func tintedImage(_ image: NSImage, color: NSColor) -> NSImage {
-        let copy = NSImage(size: image.size, flipped: false) { rect in
+        NSImage(size: image.size, flipped: false) { rect in
             image.draw(in: rect)
             color.set()
             rect.fill(using: .sourceAtop)
             return true
         }
-        return copy
     }
 }

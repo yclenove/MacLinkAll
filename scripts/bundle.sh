@@ -2,20 +2,22 @@
 set -euo pipefail
 
 # MacLinkAll .app bundler & code signer (works with CommandLineTools alone, zero Xcode.app required)
+# Atomic staging: builds, signs, and verifies in a temp dir before replacing dist/MacLinkAll.app!
+#
 # Usage:
 #   ./scripts/bundle.sh                                 # Build native arch & bundle MacLinkAll.app
 #   ./scripts/bundle.sh --universal-build               # Build arm64 + x86_64 Universal binary in one command
 #   ./scripts/bundle.sh --no-sign                       # Skip codesigning (CI)
 #   ./scripts/bundle.sh --universal <arm64_bin> <x64>   # Merge prebuilt binaries via lipo
-#   CODESIGN_IDENTITY="MacLinkAll Local Dev" ./scripts/bundle.sh
+#   CODESIGN_IDENTITY="MacLinkAll Local Dev" ./scripts/bundle.sh --universal-build
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="MacLinkAll"
 BUNDLE_ID="dev.maclinkall.app"
-VERSION="0.1.0"
-BUILD_NUM="1"
+VERSION="0.1.1"
+BUILD_NUM="2"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
-APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
+FINAL_APP="$DIST_DIR/$APP_NAME.app"
 
 NO_SIGN=0
 UNIVERSAL_BUILD=0
@@ -45,7 +47,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 mkdir -p "$DIST_DIR"
-rm -rf "$APP_BUNDLE"
+STAGE_TMP="$(mktemp -d "$DIST_DIR/.stage-XXXXXX")"
+trap 'rm -rf "$STAGE_TMP"' EXIT
+
+APP_BUNDLE="$STAGE_TMP/$APP_NAME.app"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 if [[ -n "$ARM64_BIN" && -n "$X64_BIN" ]]; then
@@ -66,9 +71,7 @@ fi
 chmod +x "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
 # Generate clean vector .icns icon using system Swift + iconutil (zero actool/Xcode dependency)
-ICON_TMP="$(mktemp -d)"
-trap 'rm -rf "$ICON_TMP"' EXIT
-ICONSET_DIR="$ICON_TMP/AppIcon.iconset"
+ICONSET_DIR="$STAGE_TMP/AppIcon.iconset"
 mkdir -p "$ICONSET_DIR"
 
 swift - "$ICONSET_DIR" <<'SWIFT'
@@ -114,7 +117,6 @@ for (name, px) in specs {
     )!
     grad.draw(in: bg, angle: -45)
 
-    // Two interlocking rings representing MacLinkAll
     NSColor.white.setStroke()
     let strokeW = max(1.5, size * 0.075)
     let leftRing = NSBezierPath(ovalIn: NSRect(x: size * 0.23, y: size * 0.34, width: size * 0.32, height: size * 0.32))
@@ -190,14 +192,19 @@ if [[ "$NO_SIGN" -eq 0 ]]; then
       IDENTITY="-"
     fi
   fi
-  echo "[bundle] Signing $APP_BUNDLE with identity: $IDENTITY"
+  echo "[bundle] Signing staged bundle with identity: $IDENTITY"
   if [[ "$IDENTITY" == "-" ]]; then
     codesign --force --deep --sign - "$APP_BUNDLE"
   else
     codesign --force --deep --options runtime --timestamp=none --sign "$IDENTITY" "$APP_BUNDLE"
   fi
   codesign --verify --deep --strict "$APP_BUNDLE"
+  codesign -dv "$APP_BUNDLE" 2>&1 | grep -E "Authority|Identifier|Signature" || true
 fi
 
-echo "[bundle] Done: $APP_BUNDLE ($(du -sh "$APP_BUNDLE" | awk '{print $1}'))"
-file "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+# Atomic swap: never destroy previous working .app until new build + sign + verify succeeded!
+rm -rf "$FINAL_APP"
+mv "$APP_BUNDLE" "$FINAL_APP"
+
+echo "[bundle] Done: $FINAL_APP ($(du -sh "$FINAL_APP" | awk '{print $1}'))"
+file "$FINAL_APP/Contents/MacOS/$APP_NAME"

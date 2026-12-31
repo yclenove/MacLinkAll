@@ -6,16 +6,18 @@ import Carbon.HIToolbox
 import Foundation
 
 /// Zero-Accessibility global hotkey registration via Carbon `RegisterEventHotKey`.
-/// Default: `⌘⌥⇧V` for plain-text clipboard sanitization.
+/// Default: `⌘⌥⇧V` for plain-text clipboard sanitization. Reports conflicts instead of failing silently.
 @MainActor
 public final class GlobalHotkeyManager {
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private var callback: (() -> Void)?
+    public private(set) var isRegistered: Bool = false
 
     public init() {}
 
-    public func registerPlainTextSanitizeHotkey(onTrigger: @escaping () -> Void) {
+    @discardableResult
+    public func registerPlainTextSanitizeHotkey(onTrigger: @escaping () -> Void) -> Bool {
         unregister()
         self.callback = onTrigger
 
@@ -25,7 +27,7 @@ public final class GlobalHotkeyManager {
         )
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        let status = InstallEventHandler(
+        let installStatus = InstallEventHandler(
             GetApplicationEventTarget(),
             { _, _, userData in
                 guard let userData else { return noErr }
@@ -40,12 +42,21 @@ public final class GlobalHotkeyManager {
             selfPtr,
             &eventHandlerRef
         )
-        guard status == noErr else { return }
+        guard installStatus == noErr else {
+            isRegistered = false
+            return false
+        }
 
         let hotKeyID = EventHotKeyID(signature: 0x4D4C4156, id: 1) // "MLAV"
         let modifiers = UInt32(cmdKey | optionKey | shiftKey)
         let keyCode = UInt32(kVK_ANSI_V)
-        RegisterEventHotKey(keyCode, modifiers, hotKeyID, GetApplicationEventTarget(), 0, &hotKeyRef)
+        let regStatus = RegisterEventHotKey(keyCode, modifiers, hotKeyID, GetApplicationEventTarget(), 0, &hotKeyRef)
+        if regStatus != noErr {
+            unregister()
+            return false
+        }
+        isRegistered = true
+        return true
     }
 
     public func unregister() {
@@ -58,5 +69,6 @@ public final class GlobalHotkeyManager {
             eventHandlerRef = nil
         }
         callback = nil
+        isRegistered = false
     }
 }

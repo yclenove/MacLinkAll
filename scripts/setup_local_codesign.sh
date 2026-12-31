@@ -15,6 +15,7 @@ if security find-identity -v -p codesigning "$KEYCHAIN" 2>/dev/null | grep -q "$
 fi
 
 TMP_DIR="$(mktemp -d)"
+chmod 700 "$TMP_DIR"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 cat > "$TMP_DIR/cert.cfg" <<CFG
@@ -41,7 +42,8 @@ openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \
   -keyout "$TMP_DIR/key.pem" \
   -out "$TMP_DIR/cert.pem" 2>/dev/null
 
-PASS="maclink-local-import"
+# Ephemeral random passphrase (never hardcoded)
+PASS="$(openssl rand -hex 24)"
 openssl pkcs12 -export -legacy \
   -inkey "$TMP_DIR/key.pem" \
   -in "$TMP_DIR/cert.pem" \
@@ -53,11 +55,18 @@ openssl pkcs12 -export \
   -out "$TMP_DIR/cert.p12" \
   -passout "pass:$PASS" 2>/dev/null
 
-echo "[codesign] Importing into login keychain..."
-security import "$TMP_DIR/cert.p12" -k "$KEYCHAIN" -P "$PASS" -T /usr/bin/codesign -A >/dev/null
+echo "[codesign] Importing into login keychain (restricted strictly to /usr/bin/codesign)..."
+security import "$TMP_DIR/cert.p12" -k "$KEYCHAIN" -P "$PASS" -T /usr/bin/codesign >/dev/null
 
-echo "[codesign] Setting user trust policy for codeSigning..."
-security add-trusted-cert -r trustRoot -p codeSign -k "$KEYCHAIN" "$TMP_DIR/cert.pem" || true
+echo "[codesign] Setting user trust policy for codeSigning (macOS will ask for login password once)..."
+if ! security add-trusted-cert -r trustRoot -p codeSign -k "$KEYCHAIN" "$TMP_DIR/cert.pem"; then
+  echo "[codesign] ERROR: Failed to trust certificate. Re-run from an interactive desktop Terminal session." >&2
+  exit 1
+fi
 
-echo "[codesign] Verifying valid codesigning identities:"
-security find-identity -v -p codesigning "$KEYCHAIN"
+echo "[codesign] Verifying valid codesigning identity:"
+if ! security find-identity -v -p codesigning "$KEYCHAIN" | grep -q "$CERT_NAME"; then
+  echo "[codesign] ERROR: Certificate was imported but is not reported as valid for codeSigning." >&2
+  exit 1
+fi
+security find-identity -v -p codesigning "$KEYCHAIN" | grep "$CERT_NAME"

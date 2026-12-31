@@ -51,7 +51,7 @@ struct MenuPopoverView: View {
             Divider()
             footerSection
         }
-        .frame(width: 372, height: 520)
+        .frame(width: 382, height: 550)
     }
 
     // MARK: - Header
@@ -71,12 +71,17 @@ struct MenuPopoverView: View {
                 HStack(spacing: 6) {
                     Text("MacLinkAll")
                         .font(.headline)
-                    Text("v0.1")
+                    Text(controller.appVersionLabel)
                         .font(.caption2)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(Color.secondary.opacity(0.14))
                         .clipShape(Capsule())
+                    if controller.activeFileDropCount > 0 {
+                        Text("直传中")
+                            .font(.caption2)
+                            .foregroundStyle(.blue)
+                    }
                 }
                 Text(statusSubtitle)
                     .font(.caption)
@@ -143,14 +148,31 @@ struct MenuPopoverView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 7))
                 }
 
+                if !controller.isConnected && !controller.discoveredPeers.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "bonjour")
+                            .foregroundStyle(.blue)
+                            .font(.caption)
+                        Text("附近发现：\(controller.discoveredPeers.map(\.deviceName).joined(separator: "、"))（配对码一致后自动连上）")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.blue.opacity(0.07))
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                }
+
                 // Quick action buttons
                 HStack(spacing: 8) {
                     Button(action: { controller.pickAndSendFiles() }) {
-                        Label("直传文件", systemImage: "paperplane.fill")
+                        Label("直传大文件", systemImage: "paperplane.fill")
                             .font(.caption)
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                    .disabled(!controller.isConnected)
                     .help("也可直接把 Finder 文件/文件夹拖到顶部菜单栏图标上")
 
                     Button(action: { controller.sanitizePlainTextNow() }) {
@@ -159,6 +181,12 @@ struct MenuPopoverView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                }
+
+                if let hkWarn = controller.hotkeyConflictWarning {
+                    Text(hkWarn)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
                 }
 
                 // Recent Clipboard History
@@ -184,11 +212,11 @@ struct MenuPopoverView: View {
                         Image(systemName: "doc.on.clipboard")
                             .font(.title3)
                             .foregroundStyle(.tertiary)
-                        Text("暂无同步记录 · 复制文字、截图或文件夹即刻跨机送达")
+                        Text("暂无同步记录 · 复制文字、富文本、截图或文件夹即刻跨机送达")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
-                        Text("密码复制默认加密直传，且在历史列表隐身")
+                        Text("密码复制默认加密直传，且在历史列表隐身不落盘")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                     }
@@ -240,36 +268,52 @@ struct MenuPopoverView: View {
 
     private func historyRow(_ item: ClipboardHistoryItem) -> some View {
         Button(action: { controller.replayHistoryItem(item) }) {
-            HStack(spacing: 8) {
-                Image(systemName: iconForKind(item.kind))
-                    .foregroundStyle(item.fromRemote ? .blue : .green)
-                    .frame(width: 18)
+            HStack(spacing: 9) {
+                if let thumbData = item.thumbnailPNG, let nsImg = NSImage(data: thumbData) {
+                    Image(nsImage: nsImg)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(width: 40, height: 40)
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                } else {
+                    Image(systemName: iconForKind(item.kind))
+                        .foregroundStyle(item.fromRemote ? .blue : .green)
+                        .frame(width: 24)
+                }
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.summary)
                         .font(.caption)
                         .lineLimit(1)
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         Text(item.fromRemote ? "来自对端" : "本机发出")
                         Text("·")
                         Text(ByteCountFormatter.string(fromByteCount: Int64(item.byteCount), countStyle: .file))
                         Text("·")
                         Text(item.timestamp, style: .time)
+                        if !item.canReplay {
+                            Text("· 已释放缓存")
+                                .foregroundStyle(.tertiary)
+                        }
                     }
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Image(systemName: "doc.on.doc")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                if item.canReplay {
+                    Image(systemName: "doc.on.doc")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 6)
             .background(Color.secondary.opacity(0.06))
             .clipShape(RoundedRectangle(cornerRadius: 7))
+            .opacity(item.canReplay ? 1.0 : 0.65)
         }
         .buttonStyle(.plain)
+        .disabled(!item.canReplay)
     }
 
     // MARK: - Settings Tab
@@ -277,27 +321,35 @@ struct MenuPopoverView: View {
     private var settingsTab: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                // Pairing Code
-                GroupBox("安全配对（X25519 + AES-256-GCM）") {
+                // Pairing Code (Keychain backed + masked + draft editing)
+                GroupBox("安全配对（Keychain + X25519 + AES-256-GCM）") {
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            TextField("双方填写相同配对码", text: $controller.settings.link.pairingCode)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(.caption, design: .monospaced))
-                            Button("随机") {
-                                controller.settings.link.pairingCode = AppSettings.generatePairingCode()
-                                controller.saveAndApplySettings()
+                        HStack(spacing: 5) {
+                            if controller.showPairingCodePlain {
+                                TextField("双方填写相同配对码", text: $controller.draftPairingCode)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(.caption, design: .monospaced))
+                            } else {
+                                SecureField("双方填写相同配对码", text: $controller.draftPairingCode)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(.caption, design: .monospaced))
                             }
-                            .controlSize(.small)
-                            Button("应用") {
-                                controller.saveAndApplySettings()
-                                controller.showToast("配对码已更新并重连")
+                            Button(action: { controller.showPairingCodePlain.toggle() }) {
+                                Image(systemName: controller.showPairingCodePlain ? "eye.slash" : "eye")
                             }
-                            .controlSize(.small)
+                            .buttonStyle(.plain)
+                            .help("显示/隐藏配对码")
                         }
-                        Text("两台 Mac 输入相同配对码即可端到端加密直连，不经任何云端。")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Button("复制配对码") { controller.copyPairingCodeToClipboard() }
+                                .controlSize(.small)
+                            Button("随机生成") { controller.generateNewPairingCode() }
+                                .controlSize(.small)
+                            Spacer()
+                            Button("保存并重连") { controller.applyDraftPairingCode() }
+                                .controlSize(.small)
+                                .buttonStyle(.borderedProminent)
+                        }
                     }
                     .padding(4)
                 }
@@ -316,25 +368,22 @@ struct MenuPopoverView: View {
                                     controller.saveAndApplySettings()
                                 }
                             )) {
-                                Text("自动择优 (雷雳 > 有线 > Wi-Fi)").tag("")
+                                Text("自动择优（雷雳 > 有线 > Wi-Fi，自动回退）").tag("")
                                 ForEach(controller.interfaces) { iface in
-                                    Text("\(iface.tier.chineseLabel) · \(iface.name) (\(iface.ipv4))")
+                                    Text("\(iface.tier.chineseLabel) · \(iface.name) (\(iface.address))")
                                         .tag(iface.name)
                                 }
                             }
                             .labelsHidden()
-                            .frame(maxWidth: 225)
+                            .frame(maxWidth: 230)
                         }
 
                         HStack(spacing: 6) {
-                            TextField("可选：直连对端 IP（留空则自动发现）", text: $controller.settings.link.manualPeerHost)
+                            TextField("可选：直连对端 IP（留空则 Bonjour 自动发现）", text: $controller.draftManualPeerHost)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.caption)
-                            Button("连接") {
-                                controller.saveAndApplySettings()
-                                controller.showToast("已应用直连地址配置")
-                            }
-                            .controlSize(.small)
+                            Button("应用") { controller.applyDraftManualPeerHost() }
+                                .controlSize(.small)
                         }
 
                         HStack {
@@ -342,19 +391,17 @@ struct MenuPopoverView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                             Spacer()
-                            Button("刷新网卡") {
-                                controller.refreshSystemState()
-                            }
-                            .font(.caption2)
-                            .buttonStyle(.plain)
-                            .foregroundStyle(.blue)
+                            Button("刷新网卡") { controller.refreshSystemStateAsync() }
+                                .font(.caption2)
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.blue)
                         }
                     }
                     .padding(4)
                 }
 
                 // Clipboard & Two-Tier Password Policy
-                GroupBox("剪贴板与密码隐私策略") {
+                GroupBox("剪贴板、富文本与密码隐私") {
                     VStack(alignment: .leading, spacing: 6) {
                         Toggle("允许跨机加密同步密码（ConcealedType）", isOn: Binding(
                             get: { controller.settings.clipboard.syncConcealedPasswords },
@@ -369,6 +416,15 @@ struct MenuPopoverView: View {
                             get: { controller.settings.clipboard.hideConcealedFromHistory },
                             set: {
                                 controller.settings.clipboard.hideConcealedFromHistory = $0
+                                controller.saveAndApplySettings()
+                            }
+                        ))
+                        .font(.caption)
+
+                        Toggle("富文本保真（同步飞书/网页 HTML & RTF 格式）", isOn: Binding(
+                            get: { controller.settings.clipboard.richTextFidelityEnabled },
+                            set: {
+                                controller.settings.clipboard.richTextFidelityEnabled = $0
                                 controller.saveAndApplySettings()
                             }
                         ))
@@ -410,16 +466,37 @@ struct MenuPopoverView: View {
                     .padding(4)
                 }
 
-                // macOS 27+ Permission Tip & Phase 2 Preview
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("macOS 27.2+ 权限提示：若系统弹出「从其他 App 粘贴」，建议在系统设置中设为「始终允许」。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text("阶段 2 预留：ESP32-S3 免驱妙控板 (05AC:0265) 穿屏手势桥 · 待硬件接入")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                // macOS 27.2+ Interactive Permission Diagnostics
+                GroupBox("macOS 27.2+ 剪贴板粘贴权限体检") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Button("测试剪贴板读取") { controller.runClipboardPermissionTest() }
+                                .controlSize(.small)
+                            Button("打开系统隐私设置") { controller.openPrivacySettings() }
+                                .controlSize(.small)
+                        }
+                        switch controller.clipboardAccessState {
+                        case .unknown:
+                            Text("首次使用若弹出「允许从其他 App 粘贴」，建议设为「始终允许」。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        case .readable(let msg):
+                            Text("✓ \(msg)")
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                        case .restricted(let msg):
+                            Text("⚠ \(msg)")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    .padding(4)
                 }
-                .padding(.horizontal, 2)
+
+                Text("阶段 2 预留：ESP32-S3 免驱妙控板 (05AC:0265) 穿屏手势桥 · 待硬件接入")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 2)
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 12)
@@ -483,6 +560,7 @@ struct MenuPopoverView: View {
     private func iconForKind(_ kind: ClipboardKind) -> String {
         switch kind {
         case .text: return "text.alignleft"
+        case .richText: return "doc.richtext"
         case .image: return "photo"
         case .files: return "folder.fill"
         }

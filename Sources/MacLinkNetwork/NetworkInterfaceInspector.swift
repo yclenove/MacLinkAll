@@ -8,25 +8,36 @@ import MacLinkProtocol
 import SystemConfiguration
 
 public struct LocalInterfaceInfo: Identifiable, Hashable, Codable, Sendable {
-    public var id: String { "\(name)-\(ipv4)" }
+    public var id: String { "\(name)-\(address)" }
     public let name: String
     public let displayName: String
-    public let ipv4: String
+    public let address: String
+    public let isIPv6: Bool
     public let tier: LinkTier
+
+    public var ipv4: String { isIPv6 ? "" : address }
 
     public init(name: String, displayName: String, ipv4: String, tier: LinkTier) {
         self.name = name
         self.displayName = displayName
-        self.ipv4 = ipv4
+        self.address = ipv4
+        self.isIPv6 = false
+        self.tier = tier
+    }
+
+    public init(name: String, displayName: String, address: String, isIPv6: Bool, tier: LinkTier) {
+        self.name = name
+        self.displayName = displayName
+        self.address = address
+        self.isIPv6 = isIPv6
         self.tier = tier
     }
 }
 
 public enum NetworkInterfaceInspector {
-    /// Excluded Apple internal / loopback / AWDL pseudo-interfaces.
     private static let ignoredPrefixes = ["lo", "awdl", "llw", "gif", "stf", "anpi", "ap", "XHC", "pktap", "iptap"]
 
-    public static func activeInterfaces() -> [LocalInterfaceInfo] {
+    public static func activeInterfaces(includeIPv6: Bool = false) -> [LocalInterfaceInfo] {
         let scMeta = readSCInterfaceMetadata()
         var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else {
@@ -45,34 +56,45 @@ public enum NetworkInterfaceInspector {
             let isLoopback = (flags & IFF_LOOPBACK) != 0
 
             if isUp && isRunning && !isLoopback,
-               let addr = current.pointee.ifa_addr,
-               addr.pointee.sa_family == UInt8(AF_INET) {
-                let name = String(cString: current.pointee.ifa_name)
-                if !shouldIgnore(interfaceName: name) {
-                    var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                    let res = getnameinfo(
-                        addr,
-                        socklen_t(addr.pointee.sa_len),
-                        &hostBuf,
-                        socklen_t(hostBuf.count),
-                        nil,
-                        0,
-                        NI_NUMERICHOST
-                    )
-                    if res == 0 {
-                        let ip = hostBuf.withUnsafeBufferPointer { ptr in
-                            ptr.baseAddress.map { String(cString: $0) } ?? ""
-                        }
-                        if !ip.isEmpty && !ip.hasPrefix("127.") {
-                            let dedupKey = "\(name)|\(ip)"
-                            if !seen.contains(dedupKey) {
-                                seen.insert(dedupKey)
-                                let meta = scMeta[name]
-                                let tier = classify(name: name, scType: meta?.type, displayName: meta?.displayName)
-                                let label = meta?.displayName ?? defaultDisplayName(name: name, tier: tier)
-                                results.append(
-                                    LocalInterfaceInfo(name: name, displayName: label, ipv4: ip, tier: tier)
-                                )
+               let addr = current.pointee.ifa_addr {
+                let family = addr.pointee.sa_family
+                let accept = (family == UInt8(AF_INET)) || (includeIPv6 && family == UInt8(AF_INET6))
+                if accept {
+                    let name = String(cString: current.pointee.ifa_name)
+                    if !shouldIgnore(interfaceName: name) {
+                        var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                        let res = getnameinfo(
+                            addr,
+                            socklen_t(addr.pointee.sa_len),
+                            &hostBuf,
+                            socklen_t(hostBuf.count),
+                            nil,
+                            0,
+                            NI_NUMERICHOST
+                        )
+                        if res == 0 {
+                            let rawIP = hostBuf.withUnsafeBufferPointer { ptr in
+                                ptr.baseAddress.map { String(cString: $0) } ?? ""
+                            }
+                            let cleanIP = rawIP.split(separator: "%").first.map(String.init) ?? rawIP
+                            let isV6 = (family == UInt8(AF_INET6))
+                            if !cleanIP.isEmpty && !cleanIP.hasPrefix("127.") && cleanIP != "::1" {
+                                let dedupKey = "\(name)|\(cleanIP)"
+                                if !seen.contains(dedupKey) {
+                                    seen.insert(dedupKey)
+                                    let meta = scMeta[name]
+                                    let tier = classify(name: name, scType: meta?.type, displayName: meta?.displayName)
+                                    let label = meta?.displayName ?? defaultDisplayName(name: name, tier: tier)
+                                    results.append(
+                                        LocalInterfaceInfo(
+                                            name: name,
+                                            displayName: label,
+                                            address: cleanIP,
+                                            isIPv6: isV6,
+                                            tier: tier
+                                        )
+                                    )
+                                }
                             }
                         }
                     }
@@ -82,9 +104,8 @@ public enum NetworkInterfaceInspector {
         }
 
         return results.sorted { lhs, rhs in
-            if lhs.tier != rhs.tier {
-                return lhs.tier < rhs.tier
-            }
+            if lhs.tier != rhs.tier { return lhs.tier < rhs.tier }
+            if lhs.isIPv6 != rhs.isIPv6 { return !lhs.isIPv6 }
             return lhs.name < rhs.name
         }
     }
@@ -93,10 +114,11 @@ public enum NetworkInterfaceInspector {
         let lowerName = name.lowercased()
         let lowerDisp = (displayName ?? "").lowercased()
 
-        if lowerName.hasPrefix("bridge")
-            || lowerDisp.contains("thunderbolt")
+        // Thunderbolt / USB4 bridges or Thunderbolt Ethernet interfaces
+        if lowerDisp.contains("thunderbolt")
             || lowerDisp.contains("usb4")
-            || lowerDisp.contains("雷雳") {
+            || lowerDisp.contains("雷雳")
+            || (lowerName.hasPrefix("bridge") && !lowerDisp.contains("docker") && !lowerDisp.contains("vmnet")) {
             return .thunderbolt
         }
         if lowerName.hasPrefix("utun")
@@ -121,10 +143,7 @@ public enum NetworkInterfaceInspector {
         if lowerDisp.contains("ethernet") || lowerDisp.contains("lan") || lowerDisp.contains("usb") {
             return .wiredEthernet
         }
-        if lowerName == "en0" {
-            // Heuristic fallback when SystemConfiguration metadata is unavailable
-            return .wifi
-        }
+        // Without SCNetworkInterface metadata, do not assume en0 is always Wi-Fi (Mac mini en0 is Ethernet!)
         if lowerName.hasPrefix("en") {
             return .wiredEthernet
         }

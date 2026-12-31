@@ -4,15 +4,16 @@
 
 import Foundation
 
-/// 4-layer clipboard loop prevention engine:
-/// 1) `changeCount` gating
-/// 2) Local write-back suppression window
-/// 3) Content / pixel SHA-256 TTL deduplication
-/// 4) Origin PeerID + transferID / HLC deduplication
+/// 4-layer clipboard loop prevention engine (v0.1.1):
+/// 1) `changeCount` gating + sleep/pause baseline reset
+/// 2) Local remote-write suppression window
+/// 3) Remote-echo SHA-256 short TTL dedup (blocks bounce-back while allowing intentional local A->B->A re-copy!)
+/// 4) Origin PeerID + transferID + HLC filtering
 public final class LoopGuard: @unchecked Sendable {
     private let lock = NSLock()
     private let localPeerID: String
-    private let hashTTL: TimeInterval
+    private let remoteEchoTTL: TimeInterval
+    private let transferTTL: TimeInterval
     private let writeGraceWindow: TimeInterval
 
     private var lastObservedChangeCount: Int?
@@ -20,18 +21,31 @@ public final class LoopGuard: @unchecked Sendable {
     private var suppressUntil: Date = .distantPast
     private var expectedChangeCountAfterWrite: Int?
 
-    private var seenContentHashes: [String: Date] = [:]
+    /// Hashes written by remote peer (short TTL blocks immediate bounce-back without blocking intentional user A->B->A copies)
+    private var remoteWrittenHashes: [String: Date] = [:]
     private var seenTransferIDs: [UUID: Date] = [:]
     private var lastHLCByPeer: [String: HLCStamp] = [:]
 
     public init(
         localPeerID: String,
-        hashTTL: TimeInterval = 12.0,
+        remoteEchoTTL: TimeInterval = 4.0,
+        transferTTL: TimeInterval = 45.0,
         writeGraceWindow: TimeInterval = 0.65
     ) {
         self.localPeerID = localPeerID
-        self.hashTTL = hashTTL
+        self.remoteEchoTTL = remoteEchoTTL
+        self.transferTTL = transferTTL
         self.writeGraceWindow = writeGraceWindow
+    }
+
+    /// Resets the baseline `changeCount` (used on startup, resume from pause, and wake from sleep).
+    public func resetBaseline(changeCount: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        lastObservedChangeCount = changeCount
+        expectedChangeCountAfterWrite = changeCount
+        suppressUntil = .distantPast
+        isWritingLocalPasteboard = false
     }
 
     /// Layer 1 + Layer 2 check before reading NSPasteboard on local change poll.
@@ -56,13 +70,13 @@ public final class LoopGuard: @unchecked Sendable {
         return true
     }
 
-    /// Marks start of remote-to-local NSPasteboard write (Layer 2).
+    /// Marks start of remote-to-local NSPasteboard write (Layer 2 + Layer 3 echo guard).
     public func beginRemoteWrite(contentHash: String, now: Date = Date()) {
         lock.lock()
         defer { lock.unlock() }
         isWritingLocalPasteboard = true
         pruneLocked(now: now)
-        seenContentHashes[contentHash] = now.addingTimeInterval(hashTTL)
+        remoteWrittenHashes[contentHash] = now.addingTimeInterval(remoteEchoTTL)
     }
 
     /// Marks end of remote-to-local NSPasteboard write with resulting `changeCount`.
@@ -75,15 +89,16 @@ public final class LoopGuard: @unchecked Sendable {
         suppressUntil = now.addingTimeInterval(writeGraceWindow)
     }
 
-    /// Layer 3 check before broadcasting a local clipboard item to peers.
+    /// Layer 3 check before broadcasting a local clipboard item:
+    /// Blocks bounce-back of content just written from remote, while allowing deliberate local A->B->A re-copies!
     public func shouldBroadcastLocalContent(sha256: String, now: Date = Date()) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         pruneLocked(now: now)
-        if let expiry = seenContentHashes[sha256], expiry > now {
+        if let expiry = remoteWrittenHashes[sha256], expiry > now {
+            // Consume once to block echo; subsequent deliberate copy after TTL works cleanly
             return false
         }
-        seenContentHashes[sha256] = now.addingTimeInterval(hashTTL)
         return true
     }
 
@@ -108,18 +123,15 @@ public final class LoopGuard: @unchecked Sendable {
         if let lastHLC = lastHLCByPeer[originPeerID], hlc <= lastHLC {
             return false
         }
-        if let expiry = seenContentHashes[sha256], expiry > now {
-            return false
-        }
 
-        seenTransferIDs[transferID] = now.addingTimeInterval(max(hashTTL, 30.0))
+        seenTransferIDs[transferID] = now.addingTimeInterval(transferTTL)
         lastHLCByPeer[originPeerID] = hlc
-        seenContentHashes[sha256] = now.addingTimeInterval(hashTTL)
+        remoteWrittenHashes[sha256] = now.addingTimeInterval(remoteEchoTTL)
         return true
     }
 
     private func pruneLocked(now: Date) {
-        seenContentHashes = seenContentHashes.filter { $0.value > now }
+        remoteWrittenHashes = remoteWrittenHashes.filter { $0.value > now }
         seenTransferIDs = seenTransferIDs.filter { $0.value > now }
     }
 }
