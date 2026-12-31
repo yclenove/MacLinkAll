@@ -22,7 +22,7 @@ struct AppSettings: Codable, Equatable {
     /// existed, ensuring subsequent manual saves or app restarts NEVER misinterpret re-entering the old code as a rotation!
     var legacyRevokedBaselineLost: Bool
 
-    static let currentSchemaVersion = 5
+    static let currentSchemaVersion = 6
     private static let storageKey = "dev.maclinkall.settings.v1"
 
     enum CodingKeys: String, CodingKey {
@@ -67,7 +67,14 @@ struct AppSettings: Codable, Equatable {
         self.bleIntervalSeconds = (try? c.decode(Double.self, forKey: .bleIntervalSeconds)) ?? 8.0
         self.trustedPeers = (try? c.decode([String: String].self, forKey: .trustedPeers)) ?? [:]
         self.legacyMigrationReason = try? c.decodeIfPresent(LegacyMigrationReason.self, forKey: .legacyMigrationReason)
-        self.legacyRevokedBaselineLost = (try? c.decode(Bool.self, forKey: .legacyRevokedBaselineLost)) ?? false
+        let hasLegacyRevokedInDecoded = self.link.revokedPeerIDs.contains { !PairingCrypto.isCryptographicPeerID($0) }
+        if let decodedLost = try? c.decodeIfPresent(Bool.self, forKey: .legacyRevokedBaselineLost) {
+            self.legacyRevokedBaselineLost = decodedLost
+        } else {
+            // N01 fix: When upgrading from pre-v0.1.8 schemas (< 6) that lacked `legacyRevokedBaselineLost`,
+            // conservatively treat baseline as lost whenever legacy revocations exist (zero impact on default users!).
+            self.legacyRevokedBaselineLost = (ver < 6) && hasLegacyRevokedInDecoded
+        }
         // S1-12 + N08: keep link.trustedPeerIDs synchronized and free of revoked peers
         let combinedTrusted = Set(self.trustedPeers.keys).union(self.link.trustedPeerIDs)
         self.link.trustedPeerIDs = combinedTrusted.subtracting(self.link.revokedPeerIDs)
@@ -132,10 +139,10 @@ struct AppSettings: Codable, Equatable {
             } else if !loaded.legacyRevokedBaselineLost {
                 verifiedBaseline = normalized
             } else {
-                // Baseline was already overwritten while unknown before a restart: NEVER accept current Keychain value as pre-migration baseline!
+                // Baseline was already overwritten/missing/pre-v0.1.8 while legacy revocations existed: NEVER trust current Keychain value as pre-migration baseline!
                 verifiedBaseline = nil
             }
-        case .notFound, .found:
+        case .notFound, .empty, .found:
             if hasLegacyRevoked {
                 // Pre-migration Keychain code missing/empty while legacy revocations exist -> baseline is permanently unverified!
                 loaded.legacyRevokedBaselineLost = true

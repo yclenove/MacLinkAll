@@ -584,6 +584,8 @@ private final class ActivePeerConnection: @unchecked Sendable {
 
     // Bounded inbound streaming transfers
     var incomingTransfers: [UUID: IncomingStreamingTransfer] = [:]
+    /// E01: Marks a replaced connection kept open briefly on server side to let peer finish reading buffered TCP data
+    var isServerDraining: Bool = false
 
     var hasActiveTransfers: Bool {
         activeSmallOutbound != nil || activeLargeOutbound != nil
@@ -638,8 +640,7 @@ private final class ActivePeerConnection: @unchecked Sendable {
         return total
     }
 
-    func cleanupAllTransfers() {
-        isClosed = true
+    func cleanupOutboundTransfersOnly() {
         handshakeDeadlineTimer?.cancel()
         handshakeDeadlineTimer = nil
         controlSendQueue.removeAll()
@@ -654,6 +655,11 @@ private final class ActivePeerConnection: @unchecked Sendable {
         smallOutboundQueue.removeAll()
         for item in largeOutboundQueue { item.cleanup(completedNormally: false) }
         largeOutboundQueue.removeAll()
+    }
+
+    func cleanupAllTransfers() {
+        isClosed = true
+        cleanupOutboundTransfersOnly()
         for (_, rx) in incomingTransfers { rx.abortAndCleanup() }
         incomingTransfers.removeAll()
     }
@@ -729,6 +735,10 @@ public final class LinkManager: @unchecked Sendable {
     private var activePeer: ActivePeerConnection?
     private var pendingByID: [UUID: ActivePeerConnection] = [:]
     private var pendingTargetKeys: Set<String> = []
+    /// E01 fix: Replaced connections held read-only during upgrade drain so in-flight inbound chunks finish without split-brain!
+    private var drainingReplacedConnections: [UUID: ActivePeerConnection] = [:]
+    private var drainingCleanupTimers: [UUID: DispatchSourceTimer] = [:]
+    private var rejectedOrdinaryDuringUpgradeCount: Int = 0
     /// F07: Transfers held during a specific upgrade transaction (explicitly owned by `upgradeTransactionID`!)
     private var deferredDuringUpgrade: [(transfer: OutboundStreamingTransfer, expectedPeerID: String, upgradeTransactionID: UUID)] = []
     private var pingTimer: DispatchSourceTimer?
@@ -844,6 +854,24 @@ public final class LinkManager: @unchecked Sendable {
         queue.sync {
             pendingByID.values.filter { $0.targetKey.hasPrefix("inbound:") }.count
         }
+    }
+
+    /// N05/#20: Read-only counter of ordinary connections rejected because an upgrade probe awaited confirmation.
+    public var rejectedOrdinaryDuringUpgradeCountForTesting: Int {
+        queue.sync { rejectedOrdinaryDuringUpgradeCount }
+    }
+
+    /// N05/#17: Read-only snapshot of active inbound streaming progress executed strictly on the network serial queue.
+    public var inboundProgressSnapshot: [(id: UUID, receivedChunks: Int, totalChunks: UInt32)] {
+        queue.sync {
+            guard let peer = activePeer else { return [] }
+            return peer.incomingTransfers.map { ($0.key, Int($0.value.nextChunkIndex), $0.value.expectedChunks) }
+        }
+    }
+
+    /// E01: Read-only count of replaced connections currently finishing graceful inbound drain.
+    public var drainingConnectionCountForTesting: Int {
+        queue.sync { drainingReplacedConnections.count }
     }
 
     private func registerReadyFileLease(for url: URL) -> PayloadMemoryLease {
@@ -1414,6 +1442,7 @@ public final class LinkManager: @unchecked Sendable {
         pathMonitor = nil
         drainAllDeferredTransfersLocked(onto: nil)
         cancelAllPendingLocked()
+        closeAllDrainingConnectionsLocked()
         teardownActivePeerLocked()
     }
 
@@ -2150,6 +2179,7 @@ public final class LinkManager: @unchecked Sendable {
         if confirmedUpgradeExistingID == nil,
            let awaitingProbe = activeUpgradeProbeAwaitingConfirmLocked(),
            awaitingProbe.id != peerConn.id {
+            rejectedOrdinaryDuringUpgradeCount += 1
             peerConn.cleanupAllTransfers()
             peerConn.connection.stateUpdateHandler = nil
             peerConn.connection.viabilityUpdateHandler = nil
@@ -2161,12 +2191,11 @@ public final class LinkManager: @unchecked Sendable {
             let existingRemote = existing.session?.remoteIdentity.peerID
 
             if let expectedExistingID = confirmedUpgradeExistingID {
-                // F07 fix: server-authoritative upgrade ONLY swaps the exact original idle connection for the SAME peerID!
-                // Never tears down a different/newer connection OR a newly started transfer on `existing`,
-                // AND always drains this probe's deferred transfers (Gap B)!
+                // F07 + E01 fix: Server-authoritative upgrade ONLY swaps the exact original connection for the SAME peerID!
+                // Never creates split-brain: BOTH sides promote `peerConn` while gracefully draining any remaining
+                // in-flight inbound bytes on `existing` in read-only `drainingReplacedConnections`!
                 guard existing.id == expectedExistingID,
-                      existingRemote == newRemote,
-                      !existing.hasActiveTransfers else {
+                      existingRemote == newRemote else {
                     peerConn.cleanupAllTransfers()
                     peerConn.connection.stateUpdateHandler = nil
                     peerConn.connection.viabilityUpdateHandler = nil
@@ -2176,10 +2205,7 @@ public final class LinkManager: @unchecked Sendable {
                     }
                     return false
                 }
-                existing.cleanupAllTransfers()
-                existing.connection.stateUpdateHandler = nil
-                existing.connection.viabilityUpdateHandler = nil
-                existing.connection.cancel()
+                retireReplacedConnectionForDrainLocked(existing, isServerSide: (peerConn.role == .server))
             } else {
                 // S1-05: NEVER tear down an active transfer on existing connection (for EITHER same peer OR different peer)
                 if existing.hasActiveTransfers {
@@ -2325,9 +2351,19 @@ public final class LinkManager: @unchecked Sendable {
             return
         }
 
-        // S1-05: strictly ignore business frames arriving on any non-active connection
-        guard activePeer?.id == peerConn.id else {
+        // S1-05 + E01: Ignore business frames on non-active connections EXCEPT read-only completion frames
+        // for already-started inbound transfers on a gracefully draining replaced connection!
+        let isDraining = (drainingReplacedConnections[peerConn.id] != nil)
+        guard activePeer?.id == peerConn.id || isDraining else {
             return
+        }
+        if isDraining {
+            switch frame.type {
+            case .clipChunk, .clipCommit, .transferCancel:
+                break
+            default:
+                return
+            }
         }
 
         switch frame.type {
@@ -2459,13 +2495,19 @@ public final class LinkManager: @unchecked Sendable {
             } catch {
                 peerConn.incomingTransfers.removeValue(forKey: transferID)?.abortAndCleanup()
                 if case .fileDrop(let dropOffer) = rx.kind {
-                    sendFileDropAckLocked(FileDropAckPayload(transferID: dropOffer.transferID, succeeded: false, errorMessage: error.localizedDescription), on: peerConn)
+                    sendFileDropAckLocked(FileDropAckPayload(transferID: dropOffer.transferID, succeeded: false, errorMessage: error.localizedDescription), on: activePeer ?? peerConn)
                 }
+            }
+            if isDraining && !peerConn.isServerDraining && peerConn.incomingTransfers.isEmpty {
+                closeDrainingConnectionLocked(id: peerConn.id)
             }
 
         case .clipCommit:
             guard let commit = try? JSONDecoder().decode(ClipCommitPayload.self, from: frame.payload) else { return }
             finalizeIncomingTransferLocked(transferID: commit.transferID, commitSHA: commit.sha256, on: peerConn)
+            if isDraining && !peerConn.isServerDraining && peerConn.incomingTransfers.isEmpty {
+                closeDrainingConnectionLocked(id: peerConn.id)
+            }
 
         case .windowCredit:
             break
@@ -2473,7 +2515,14 @@ public final class LinkManager: @unchecked Sendable {
         case .transferCancel:
             // F04 fix: cancel BOTH matching inbound AND matching outbound (active slots + queues + deferred)!
             if let cancel = try? JSONDecoder().decode(TransferCancelPayload.self, from: frame.payload) {
-                handleRemoteTransferCancelLocked(transferID: cancel.transferID, on: peerConn)
+                if isDraining {
+                    peerConn.incomingTransfers.removeValue(forKey: cancel.transferID)?.abortAndCleanup()
+                    if !peerConn.isServerDraining && peerConn.incomingTransfers.isEmpty {
+                        closeDrainingConnectionLocked(id: peerConn.id)
+                    }
+                } else {
+                    handleRemoteTransferCancelLocked(transferID: cancel.transferID, on: peerConn)
+                }
             }
 
         case .fileDropAck:
@@ -3154,7 +3203,53 @@ public final class LinkManager: @unchecked Sendable {
         return false
     }
 
+    private func retireReplacedConnectionForDrainLocked(_ oldConn: ActivePeerConnection, isServerSide: Bool) {
+        oldConn.cleanupOutboundTransfersOnly()
+        if !isServerSide && oldConn.incomingTransfers.isEmpty {
+            oldConn.cleanupAllTransfers()
+            oldConn.connection.stateUpdateHandler = nil
+            oldConn.connection.viabilityUpdateHandler = nil
+            oldConn.connection.cancel()
+            return
+        }
+        // Bound draining pool (max 4 entries) so repeated upgrades can never accumulate sockets
+        while drainingReplacedConnections.count >= 4, let oldestID = drainingReplacedConnections.keys.first {
+            closeDrainingConnectionLocked(id: oldestID)
+        }
+        oldConn.isServerDraining = isServerSide
+        drainingReplacedConnections[oldConn.id] = oldConn
+        let drainTimeout: TimeInterval = isServerSide ? 3.0 : 10.0
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + drainTimeout)
+        let connID = oldConn.id
+        timer.setEventHandler { [weak self] in
+            self?.closeDrainingConnectionLocked(id: connID)
+        }
+        drainingCleanupTimers[connID] = timer
+        timer.resume()
+    }
+
+    private func closeDrainingConnectionLocked(id: UUID) {
+        drainingCleanupTimers.removeValue(forKey: id)?.cancel()
+        guard let conn = drainingReplacedConnections.removeValue(forKey: id) else { return }
+        conn.cleanupAllTransfers()
+        conn.connection.stateUpdateHandler = nil
+        conn.connection.viabilityUpdateHandler = nil
+        conn.connection.cancel()
+    }
+
+    private func closeAllDrainingConnectionsLocked() {
+        for id in Array(drainingReplacedConnections.keys) {
+            closeDrainingConnectionLocked(id: id)
+        }
+    }
+
     private func dropConnectionLocked(_ peerConn: ActivePeerConnection, reason: String?) {
+        // E01 fix: EOF/reset on a draining replaced connection simply finishes its cleanup without touching activePeer!
+        if drainingReplacedConnections[peerConn.id] != nil {
+            closeDrainingConnectionLocked(id: peerConn.id)
+            return
+        }
         let wasPendingUnfinishedOutbound = (!peerConn.handshakeCompleted && !peerConn.isUpgradeProbe && !peerConn.targetKey.hasPrefix("inbound:"))
         let wasUpgradeProbe = peerConn.isUpgradeProbe
         pendingByID.removeValue(forKey: peerConn.id)

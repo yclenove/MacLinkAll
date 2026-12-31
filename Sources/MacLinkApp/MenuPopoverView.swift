@@ -479,7 +479,8 @@ struct MenuPopoverView: View {
                             .controlSize(.small)
                             .foregroundStyle(.red)
                             Spacer()
-                            if !controller.settings.link.revokedPeerIDs.isEmpty {
+                            if !controller.settings.link.revokedPeerIDs.isEmpty
+                               && !(controller.settings.link.legacyIdentityMigrationRequired && controller.settings.legacyMigrationReason == .legacyRevokedPeers) {
                                 Button("解除吊销(\(controller.settings.link.revokedPeerIDs.count))") {
                                     controller.clearRevokedPeers()
                                 }

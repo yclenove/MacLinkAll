@@ -193,6 +193,42 @@ private final class OnceLeaseRelease: @unchecked Sendable {
     }
 }
 
+/// E04 fix: Thread-safe registry tracking BOTH the currently committed pasteboard cache path AND any
+/// in-flight unpacked/written cache paths awaiting MainActor commit, so `clearHistory()` on `workQueue`
+/// NEVER deletes a directory/file that just finished unpacking for an imminent pasteboard write!
+private final class ProtectedCacheRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var activePath: String?
+    private var inFlightCounts: [String: Int] = [:]
+
+    func setActive(_ path: String?) {
+        lock.withLock { activePath = path }
+    }
+
+    func addInFlight(_ path: String) {
+        lock.withLock { inFlightCounts[path, default: 0] += 1 }
+    }
+
+    func removeInFlight(_ path: String) {
+        lock.withLock {
+            guard let cur = inFlightCounts[path] else { return }
+            if cur <= 1 {
+                inFlightCounts.removeValue(forKey: path)
+            } else {
+                inFlightCounts[path] = cur - 1
+            }
+        }
+    }
+
+    func allProtectedPaths() -> Set<String> {
+        lock.withLock {
+            var set = Set(inFlightCounts.keys)
+            if let activePath { set.insert(activePath) }
+            return set
+        }
+    }
+}
+
 @MainActor
 public final class ClipboardEngine {
     public static let localOnlyMarkerType = NSPasteboard.PasteboardType("dev.maclinkall.local-only")
@@ -244,6 +280,7 @@ public final class ClipboardEngine {
     private let captureRevisionCounter = AtomicRevision()
     private var commitRevision: UInt64 = 0
     private var activeProtectedCacheURL: URL?
+    private nonisolated let protectedCacheRegistry = ProtectedCacheRegistry()
     private let workQueue = DispatchQueue(label: "com.maclinkall.clipboard.work", qos: .userInitiated)
 
     private var imageCacheDir: URL {
@@ -347,10 +384,13 @@ public final class ClipboardEngine {
         onHistoryChanged?(history)
         let imgDir = imageCacheDir
         let fDir = filesCacheDir
-        let protectedPath = activeProtectedCacheURL?.standardizedFileURL.path
+        let registry = protectedCacheRegistry
+        // E04 fix: Snapshot protected paths INSIDE `workQueue` right before deletion so any file/image
+        // unpacked earlier on `workQueue` and awaiting MainActor pasteboard commit is strictly preserved!
         workQueue.async {
-            Self.cleanupDirectory(imgDir, protectingPath: protectedPath)
-            Self.cleanupDirectory(fDir, protectingPath: protectedPath)
+            let protected = registry.allProtectedPaths()
+            Self.cleanupDirectory(imgDir, protectingPaths: protected)
+            Self.cleanupDirectory(fDir, protectingPaths: protected)
         }
     }
 
@@ -712,7 +752,8 @@ public final class ClipboardEngine {
                 guard case .file(let archiveURL, _, _) = payload else { return }
                 let destDir = fDir.appendingPathComponent(offer.transferID.uuidString, isDirectory: true)
                 do {
-                    // Q04 fix: Protect and track the ACTUAL published directory (including `-2`/`-3` collision suffix)!
+                    // Q04 + E04 fix: Protect actual published directory (including `-2`/`-3` suffix) immediately on `workQueue`
+                    // BEFORE any subsequent `clearHistory()` or `pruneDirectory` can run, and hold until MainActor commits!
                     let unpacked = try DirectoryArchive.unpackFromFileWithRoot(
                         archiveURL: archiveURL,
                         expectedSHA256: offer.sha256,
@@ -720,9 +761,13 @@ public final class ClipboardEngine {
                         maxPayloadBytes: maxBytes
                     )
                     let actualDestDir = unpacked.publishedDirectory
+                    let actualPath = actualDestDir.standardizedFileURL.path
                     let extractedURLs = unpacked.topLevelItems
-                    Self.pruneDirectory(fDir, maxItems: 16, protectingPath: actualDestDir.standardizedFileURL.path)
+                    let registry = self.protectedCacheRegistry
+                    registry.addInFlight(actualPath)
+                    Self.pruneDirectory(fDir, maxItems: 16, protectingPaths: registry.allProtectedPaths())
                     Task { @MainActor [weak self] in
+                        defer { registry.removeInFlight(actualPath) }
                         guard let self, self.settings.syncEnabled, expectedCommitRev == self.commitRevision else { return }
                         let pb = self.pasteboard
                         self.loopGuard.beginRemoteWrite(contentHash: offer.sha256)
@@ -731,6 +776,7 @@ public final class ClipboardEngine {
                         self.loopGuard.endRemoteWrite(resultingChangeCount: pb.changeCount)
                         if wrote {
                             self.activeProtectedCacheURL = actualDestDir
+                            registry.setActive(actualPath)
                             self.recordHistory(
                                 offer: offer,
                                 byteCount: Int(min(offer.totalBytes, UInt64(Int.max))),
@@ -978,7 +1024,8 @@ public final class ClipboardEngine {
                         try? FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
                         if (try? outboundBytes.write(to: cachedURL, options: .atomic)) != nil {
                             storage = .cachedFile(cachedURL)
-                            Self.pruneDirectory(imgDir, maxItems: 35, protectingPath: cachedURL.standardizedFileURL.path)
+                            let prot = self.protectedCacheRegistry.allProtectedPaths().union([cachedURL.standardizedFileURL.path])
+                            Self.pruneDirectory(imgDir, maxItems: 35, protectingPaths: prot)
                         }
                     }
                 }
@@ -1310,7 +1357,8 @@ public final class ClipboardEngine {
                 let candidateURL = imgDir.appendingPathComponent("clip-\(offer.transferID.uuidString).\(ext)")
                 if (try? imageData.write(to: candidateURL, options: .atomic)) != nil {
                     cachedFileURL = candidateURL
-                    Self.pruneDirectory(imgDir, maxItems: 35, protectingPath: candidateURL.standardizedFileURL.path)
+                    let prot = self.protectedCacheRegistry.allProtectedPaths().union([candidateURL.standardizedFileURL.path])
+                    Self.pruneDirectory(imgDir, maxItems: 35, protectingPaths: prot)
                 }
                 if inputIsPNG {
                     if imageData.count <= 24 * 1024 * 1024 {
@@ -1339,10 +1387,18 @@ public final class ClipboardEngine {
             }
 
             let thumb = isConcealed ? nil : ImageTranscoder.makeThumbnailPNG(imageData, maxPixelSize: 96)
+            let registry = self.protectedCacheRegistry
+            let inFlightImagePath = cachedFileURL?.standardizedFileURL.path
+            if let inFlightImagePath {
+                registry.addInFlight(inFlightImagePath)
+            }
 
             Task { @MainActor [weak self] in
-                // F06 fix: Release memory lease strictly AFTER pasteboard write (or early abort) finishes!
-                defer { leaseRelease?.release() }
+                // F06 + E04 fix: Release memory lease and in-flight cache guard strictly AFTER pasteboard write (or abort)!
+                defer {
+                    if let inFlightImagePath { registry.removeInFlight(inFlightImagePath) }
+                    leaseRelease?.release()
+                }
                 guard let self else {
                     if let url = cachedFileURL { try? FileManager.default.removeItem(at: url) }
                     onDone?(false)
@@ -1386,6 +1442,7 @@ public final class ClipboardEngine {
                 if wrote {
                     if let url = cachedFileURL {
                         self.activeProtectedCacheURL = url
+                        registry.setActive(url.standardizedFileURL.path)
                     }
                     if shouldRecord {
                         let storage: HistoryStorage
@@ -1567,7 +1624,7 @@ public final class ClipboardEngine {
         }
     }
 
-    private nonisolated static func pruneDirectory(_ dir: URL, maxItems: Int, protectingPath: String?) {
+    private nonisolated static func pruneDirectory(_ dir: URL, maxItems: Int, protectingPaths: Set<String>) {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
             at: dir,
@@ -1582,16 +1639,16 @@ public final class ClipboardEngine {
             return da > db
         }
         for old in sorted.dropFirst(maxItems) {
-            if let prot = protectingPath, old.standardizedFileURL.path == prot { continue }
+            if protectingPaths.contains(old.standardizedFileURL.path) { continue }
             try? fm.removeItem(at: old)
         }
     }
 
-    private nonisolated static func cleanupDirectory(_ dir: URL, protectingPath: String?) {
+    private nonisolated static func cleanupDirectory(_ dir: URL, protectingPaths: Set<String>) {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
         for entry in entries {
-            if let prot = protectingPath, entry.standardizedFileURL.path == prot { continue }
+            if protectingPaths.contains(entry.standardizedFileURL.path) { continue }
             try? fm.removeItem(at: entry)
         }
     }

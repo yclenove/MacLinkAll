@@ -333,8 +333,27 @@ public enum DirectoryArchive {
             return DirIdentity(dev: st.st_dev, ino: st.st_ino)
         }
 
-        /// H01 fix: Pure FD-anchored recursive cleanup (NEVER uses path-based `FileManager.removeItem` on staging dir!).
-        func emptyDirectoryAnchored(dirFD: Int32) {
+        func livePath(of fd: Int32) -> String? {
+            var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            guard Darwin.fcntl(fd, F_GETPATH, &buf) == 0 else { return nil }
+            return buf.withUnsafeBufferPointer { ptr in
+                guard let base = ptr.baseAddress else { return nil }
+                return String(cString: base)
+            }
+        }
+
+        func lstatDirectoryIdentity(at path: String) -> DirIdentity? {
+            var st = Darwin.stat()
+            guard Darwin.lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
+            return DirIdentity(dev: st.st_dev, ino: st.st_ino)
+        }
+
+        /// Declared ahead of cleanup defer so identity-verified recursive cleanup can strictly verify every child subdir `(dev, ino)` (H01).
+        var dirIdentityByPathBytes: [[UInt8]: DirIdentity] = [:]
+
+        /// H01 fix: Pure FD-anchored, per-subdir `(dev, ino)`-verified recursive cleanup!
+        /// Refuses to `fchmodat`, descend into, or delete any directory not recorded as created by this unpack!
+        func emptyDirectoryAnchored(dirFD: Int32, dirPathBytes: [UInt8]) {
             _ = Darwin.fchmod(dirFD, 0o700)
             let scanFD = Darwin.dup(dirFD)
             guard scanFD >= 0 else { return }
@@ -355,12 +374,32 @@ public enum DirectoryArchive {
                 if Darwin.unlinkat(dirFD, entryName, 0) == 0 {
                     continue
                 }
+                let unlinkErr = errno
+                guard unlinkErr == EPERM || unlinkErr == EISDIR else {
+                    continue
+                }
+                let childPathBytes = dirPathBytes.isEmpty
+                    ? Array(entryName.utf8)
+                    : (dirPathBytes + [0x2F] + Array(entryName.utf8))
+                guard let expectedChildIdent = dirIdentityByPathBytes[childPathBytes] else {
+                    continue
+                }
+                var st = Darwin.stat()
+                guard Darwin.fstatat(dirFD, entryName, &st, AT_SYMLINK_NOFOLLOW) == 0,
+                      (st.st_mode & S_IFMT) == S_IFDIR,
+                      DirIdentity(dev: st.st_dev, ino: st.st_ino) == expectedChildIdent else {
+                    continue
+                }
                 _ = Darwin.fchmodat(dirFD, entryName, 0o700, AT_SYMLINK_NOFOLLOW)
                 let childFD = Darwin.openat(dirFD, entryName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
                 if childFD >= 0 {
-                    emptyDirectoryAnchored(dirFD: childFD)
-                    Darwin.close(childFD)
-                    _ = Darwin.unlinkat(dirFD, entryName, AT_REMOVEDIR)
+                    if (try? statIdentity(of: childFD, pathLabel: entryName)) == expectedChildIdent {
+                        emptyDirectoryAnchored(dirFD: childFD, dirPathBytes: childPathBytes)
+                        Darwin.close(childFD)
+                        _ = Darwin.unlinkat(dirFD, entryName, AT_REMOVEDIR)
+                    } else {
+                        Darwin.close(childFD)
+                    }
                 }
             }
         }
@@ -377,29 +416,39 @@ public enum DirectoryArchive {
                 Darwin.close(checkFD)
                 return
             }
-            emptyDirectoryAnchored(dirFD: checkFD)
+            emptyDirectoryAnchored(dirFD: checkFD, dirPathBytes: [])
             Darwin.close(checkFD)
             _ = Darwin.unlinkat(parentFD, name, AT_REMOVEDIR)
         }
+
+        guard let initialParentLivePath = livePath(of: destParentFD) else {
+            throw MacLinkError.ioFailure("F_GETPATH failed on destination parent directory (errno \(errno))")
+        }
+        let initialParentIdentity = try statIdentity(of: destParentFD, pathLabel: "<dest-parent>")
 
         let stagingName = ".maclink-stage-\(UUID().uuidString)"
         guard Darwin.mkdirat(destParentFD, stagingName, 0o700) == 0 else {
             throw MacLinkError.ioFailure("Failed to create staging directory (errno \(errno))")
         }
-        // Register FD-anchored cleanup BEFORE openat/fstat so even early failures never leak a staging directory (H01)!
-        var stagingNeedsCleanup = true
+        // H01 + E03 fix: Register `close(stagingFD)` OUTERMOST so LIFO defer executes identity-verified cleanup BEFORE
+        // closing `stagingFD` (keeping root `(dev, ino)` pinned throughout cleanup!), and track `activeCleanupName`
+        // across rename so post-rename failures roll back our verified directory cleanly!
+        var stagingFD: Int32 = -1
+        defer {
+            if stagingFD >= 0 { Darwin.close(stagingFD) }
+        }
+        var activeCleanupName: String? = stagingName
         var stagingRootIdentityOpt: DirIdentity? = nil
         defer {
-            if stagingNeedsCleanup {
-                removeStagingAnchored(parentFD: destParentFD, name: stagingName, expectedIdentity: stagingRootIdentityOpt)
+            if let cleanupName = activeCleanupName {
+                removeStagingAnchored(parentFD: destParentFD, name: cleanupName, expectedIdentity: stagingRootIdentityOpt)
             }
         }
 
-        let stagingFD = Darwin.openat(destParentFD, stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        stagingFD = Darwin.openat(destParentFD, stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard stagingFD >= 0 else {
             throw MacLinkError.ioFailure("Failed to open staging directory (errno \(errno))")
         }
-        defer { Darwin.close(stagingFD) }
 
         let stagingRootIdentity = try statIdentity(of: stagingFD, pathLabel: "<staging-root>")
         stagingRootIdentityOpt = stagingRootIdentity
@@ -437,7 +486,6 @@ public enum DirectoryArchive {
         /// F05 + R01 fix: Exact raw UTF-8 byte-keyed registries + compact tree structure for O(N) post-order DFS verification!
         var explicitDirectoryPathBytes: Set<[UInt8]> = []
         var implicitDirectoryPathBytes: Set<[UInt8]> = []
-        var dirIdentityByPathBytes: [[UInt8]: DirIdentity] = [:]
         var seenDirInodes: Set<DirIdentity> = []
         var dirChildrenByParentBytes: [[UInt8]: [(leaf: String, pathBytes: [UInt8], expectedIdentity: DirIdentity)]] = [:]
         var explicitDirModeByPathBytes: [[UInt8]: mode_t] = [:]
@@ -697,12 +745,13 @@ public enum DirectoryArchive {
         }
         try verifyAndRestoreSubtree(parentFD: stagingFD, parentPathBytes: [])
 
-        // H01 fix: Pin `stagingFD` open across the ENTIRE publish loop (kernel cannot reuse its `(dev, ino)`!),
-        // re-verify `stagingName` identity before EVERY `renameatx_np(RENAME_EXCL)` attempt (including EEXIST retries),
-        // AND verify the published `finalName` inode IMMEDIATELY AFTER `renameatx_np` succeeds before relaxing mode to 0o755!
+        // H01 + E03 fix: Pin `stagingFD` open across the ENTIRE publish loop (and cleanup!), re-verify `stagingName`
+        // before EVERY `renameatx_np(RENAME_EXCL)` attempt, verify `postFD == stagingRootIdentity` immediately after
+        // rename, roll back `finalName` on post-rename error, AND verify live kernel paths via `F_GETPATH` + `lstat`!
         let baseName = destinationRoot.lastPathComponent
         var finalName = baseName
         var suffix = 2
+        let finalPublishedRoot: URL
         while true {
             let preFD = Darwin.openat(destParentFD, stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
             guard preFD >= 0 else {
@@ -721,19 +770,31 @@ public enum DirectoryArchive {
             }
 
             if Darwin.renameatx_np(destParentFD, stagingName, destParentFD, finalName, UInt32(RENAME_EXCL)) == 0 {
+                activeCleanupName = finalName
                 let postFD = Darwin.openat(destParentFD, finalName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
                 guard postFD >= 0 else {
+                    activeCleanupName = nil
                     throw MacLinkError.unsafeArchivePath("Published directory vanished or became symlink immediately after publish (errno \(errno))")
                 }
                 defer { Darwin.close(postFD) }
                 let publishedIdent = try statIdentity(of: postFD, pathLabel: finalName)
                 guard publishedIdent == stagingRootIdentity else {
+                    activeCleanupName = nil
                     throw MacLinkError.unsafeArchivePath("Published directory identity mismatch (staging root replaced during publish)")
                 }
                 guard Darwin.fchmod(postFD, 0o755) == 0 else {
                     throw MacLinkError.ioFailure("fchmod failed on published directory (errno \(errno))")
                 }
-                stagingNeedsCleanup = false
+                guard let parentLivePath = livePath(of: destParentFD),
+                      let publishedLivePath = livePath(of: postFD),
+                      parentLivePath == initialParentLivePath,
+                      lstatDirectoryIdentity(at: parentLivePath) == initialParentIdentity,
+                      URL(fileURLWithPath: publishedLivePath).deletingLastPathComponent().path == parentLivePath,
+                      lstatDirectoryIdentity(at: publishedLivePath) == stagingRootIdentity else {
+                    throw MacLinkError.unsafeArchivePath("Published directory or parent path changed concurrently during publish")
+                }
+                finalPublishedRoot = URL(fileURLWithPath: publishedLivePath, isDirectory: true)
+                activeCleanupName = nil
                 break
             }
             if errno == EEXIST {
@@ -744,10 +805,9 @@ public enum DirectoryArchive {
             throw MacLinkError.ioFailure("Atomic publish renameatx_np failed (errno \(errno))")
         }
 
-        let finalRoot = canonicalDestParent.appendingPathComponent(finalName, isDirectory: true)
         return UnpackedArchiveResult(
-            publishedDirectory: finalRoot,
-            topLevelItems: topLevelOrder.map { finalRoot.appendingPathComponent($0) }
+            publishedDirectory: finalPublishedRoot,
+            topLevelItems: topLevelOrder.map { finalPublishedRoot.appendingPathComponent($0) }
         )
     }
 

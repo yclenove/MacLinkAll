@@ -119,7 +119,7 @@ final class AppController: ObservableObject {
         self.draftPairingCode = loaded.link.pairingCode
         self.draftManualPeerHost = loaded.link.manualPeerHost
 
-        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.8"
+        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.9"
         self.appVersionLabel = "v\(shortVer)"
 
         let identity = PeerIdentity(
@@ -214,29 +214,40 @@ final class AppController: ObservableObject {
     }
 
     /// F03 + N03 + N01 + F19 fix: Strictly persist pairingCode to Keychain FIRST; on failure, keep old runtime & persisted config untouched!
-    /// Never clears `revokedPeerIDs` unless a verified pre-migration baseline proves genuine credential rotation!
+    /// Never clears `revokedPeerIDs` unless a verified pre-migration baseline proves genuine credential rotation,
+    /// AND latches `legacyRevokedBaselineLost = true` to UserDefaults BEFORE overwriting Keychain whenever legacy revocations exist (crash-safe)!
     func applyDraftPairingCode() {
         let trimmed = PairingCrypto.normalizedPairingCode(draftPairingCode)
         guard !trimmed.isEmpty else {
             showToast("配对码不能为空")
             return
         }
-        let status = KeychainHelper.savePairingCode(trimmed)
-        guard status == errSecSuccess else {
-            setPersistentAlert("钥匙串保存失败（OSStatus \(status)），原配对码与当前连接配置保持未变，请修复钥匙串访问权限后重试", category: .keychain)
-            return
-        }
         let hasLegacyRevoked = settings.link.revokedPeerIDs.contains { !PairingCrypto.isCryptographicPeerID($0) }
         // N01 fix: Only compare normalized UTF-8 bytes against a VERIFIED pre-migration baseline!
-        // If baseline was unknown at startup, saving B then saving A (or restarting) MUST NEVER auto-clear legacy revocations!
         let didVerifyGenuineRotation: Bool
         if let baseline = verifiedPreMigrationPairingBaseline, !settings.legacyRevokedBaselineLost {
             didVerifyGenuineRotation = !trimmed.utf8.elementsEqual(baseline.utf8)
         } else {
             didVerifyGenuineRotation = false
         }
+
+        // N01 crash-safety fix: If legacy revocations exist and this Keychain write could change Keychain away from the
+        // pre-migration credential (either baseline is unknown OR user is rotating to a new code), durably latch
+        // `legacyRevokedBaselineLost = true` BEFORE calling `KeychainHelper.savePairingCode` so a crash between Keychain
+        // and UserDefaults writes can NEVER promote the newly written code into a trusted pre-migration baseline on restart!
+        let willOverwriteWhileLegacyRevoked = hasLegacyRevoked && (verifiedPreMigrationPairingBaseline == nil || didVerifyGenuineRotation)
+        if willOverwriteWhileLegacyRevoked && !settings.legacyRevokedBaselineLost {
+            settings.legacyRevokedBaselineLost = true
+            _ = settings.save(persistPairingCodeToKeychain: false)
+            UserDefaults.standard.synchronize()
+        }
+
+        let status = KeychainHelper.savePairingCode(trimmed)
+        guard status == errSecSuccess else {
+            setPersistentAlert("钥匙串保存失败（OSStatus \(status)），原配对码与当前连接配置保持未变，请修复钥匙串访问权限后重试", category: .keychain)
+            return
+        }
         if hasLegacyRevoked && !didVerifyGenuineRotation && verifiedPreMigrationPairingBaseline == nil {
-            // Keychain just got overwritten while original pre-migration code was unknown -> permanently latch baseline as lost!
             settings.legacyRevokedBaselineLost = true
         }
         pairingCodeReloadNeeded = false
@@ -275,6 +286,11 @@ final class AppController: ObservableObject {
     /// only mutates active pairingCode after Keychain persistence succeeds!
     func generateNewPairingCode() {
         let code = AppSettings.generatePairingCode()
+        if settings.link.revokedPeerIDs.contains(where: { !PairingCrypto.isCryptographicPeerID($0) }) && !settings.legacyRevokedBaselineLost {
+            settings.legacyRevokedBaselineLost = true
+            _ = settings.save(persistPairingCodeToKeychain: false)
+            UserDefaults.standard.synchronize()
+        }
         let status = KeychainHelper.savePairingCode(code)
         guard status == errSecSuccess else {
             setPersistentAlert("新配对码写入钥匙串失败（OSStatus \(status)），原配对码与吊销名单保持未变", category: .keychain)
@@ -304,6 +320,11 @@ final class AppController: ObservableObject {
     /// N01: One-click resolution for legacy migration banner — rotates pairing code first (fail-closed if Keychain fails).
     func completeLegacyMigrationByRotatingCode() {
         let code = AppSettings.generatePairingCode()
+        if settings.link.revokedPeerIDs.contains(where: { !PairingCrypto.isCryptographicPeerID($0) }) && !settings.legacyRevokedBaselineLost {
+            settings.legacyRevokedBaselineLost = true
+            _ = settings.save(persistPairingCodeToKeychain: false)
+            UserDefaults.standard.synchronize()
+        }
         let status = KeychainHelper.savePairingCode(code)
         guard status == errSecSuccess else {
             setPersistentAlert("新配对码写入钥匙串失败（OSStatus \(status)），迁移锁定保持开启", category: .keychain)
@@ -407,8 +428,12 @@ final class AppController: ObservableObject {
                 if !settings.legacyRevokedBaselineLost {
                     verifiedPreMigrationPairingBaseline = normalized
                 }
-            case .notFound, .found:
+            case .notFound, .empty, .found:
                 pairingCodeReloadNeeded = true
+                if settings.link.revokedPeerIDs.contains(where: { !PairingCrypto.isCryptographicPeerID($0) }) {
+                    settings.legacyRevokedBaselineLost = true
+                    verifiedPreMigrationPairingBaseline = nil
+                }
                 setPersistentAlert("已读取设备身份密钥，但钥匙串中暂无有效配对码，请在下方输入或随机生成配对码", category: .keychain)
             case .failed(let status):
                 pairingCodeReloadNeeded = true
@@ -466,6 +491,11 @@ final class AppController: ObservableObject {
         linkManager.updateConfig(settings.link)
 
         let newCode = AppSettings.generatePairingCode()
+        if settings.link.revokedPeerIDs.contains(where: { !PairingCrypto.isCryptographicPeerID($0) }) && !settings.legacyRevokedBaselineLost {
+            settings.legacyRevokedBaselineLost = true
+            _ = settings.save(persistPairingCodeToKeychain: false)
+            UserDefaults.standard.synchronize()
+        }
         let status = KeychainHelper.savePairingCode(newCode)
         if status == errSecSuccess {
             pairingCodeReloadNeeded = false
@@ -491,6 +521,11 @@ final class AppController: ObservableObject {
     }
 
     func clearRevokedPeers() {
+        // N01 fix: When legacy revoked migration lock is active, require the dedicated migration flow rather than generic clear!
+        guard !(settings.link.legacyIdentityMigrationRequired && settings.legacyMigrationReason == .legacyRevokedPeers) else {
+            showToast("请通过上方旧版吊销迁移按钮完成轮换或确认")
+            return
+        }
         settings.link.revokedPeerIDs.removeAll()
         settings.legacyRevokedBaselineLost = false
         if PairingCrypto.isValidPairingCode(settings.link.pairingCode) {

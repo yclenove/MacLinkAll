@@ -9,6 +9,7 @@ import Security
 enum KeychainReadResult {
     case found(String)
     case notFound
+    case empty
     case failed(OSStatus)
 }
 
@@ -37,11 +38,15 @@ enum KeychainHelper {
         if status == errSecItemNotFound {
             return .notFound
         }
-        guard status == errSecSuccess,
-              let data = result as? Data,
-              let str = String(data: data, encoding: .utf8),
-              !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return .failed(status == errSecSuccess ? errSecDecode : status)
+        guard status == errSecSuccess else {
+            return .failed(status)
+        }
+        guard let data = result as? Data,
+              let str = String(data: data, encoding: .utf8) else {
+            return .failed(errSecDecode)
+        }
+        if str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .empty
         }
         return .found(str)
     }
