@@ -16,12 +16,14 @@ struct AppSettings: Codable, Equatable {
     var bleIntervalSeconds: Double
     /// Persistent map of previously paired peerID -> deviceName
     var trustedPeers: [String: String]
+    /// N01: Optional persisted reason when upgrading from legacy non-`pk-` revocations or strict allowlist
+    var legacyMigrationReason: LegacyMigrationReason?
 
-    static let currentSchemaVersion = 4
+    static let currentSchemaVersion = 5
     private static let storageKey = "dev.maclinkall.settings.v1"
 
     enum CodingKeys: String, CodingKey {
-        case schemaVersion, localPeerID, link, clipboard, bleKeepaliveEnabled, bleIntervalSeconds, trustedPeers
+        case schemaVersion, localPeerID, link, clipboard, bleKeepaliveEnabled, bleIntervalSeconds, trustedPeers, legacyMigrationReason
     }
 
     init(
@@ -31,7 +33,8 @@ struct AppSettings: Codable, Equatable {
         clipboard: ClipboardSettings,
         bleKeepaliveEnabled: Bool,
         bleIntervalSeconds: Double,
-        trustedPeers: [String: String] = [:]
+        trustedPeers: [String: String] = [:],
+        legacyMigrationReason: LegacyMigrationReason? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.localPeerID = localPeerID
@@ -40,6 +43,7 @@ struct AppSettings: Codable, Equatable {
         self.bleKeepaliveEnabled = bleKeepaliveEnabled
         self.bleIntervalSeconds = bleIntervalSeconds
         self.trustedPeers = trustedPeers
+        self.legacyMigrationReason = legacyMigrationReason
     }
 
     init(from decoder: Decoder) throws {
@@ -57,9 +61,12 @@ struct AppSettings: Codable, Equatable {
         self.bleKeepaliveEnabled = (try? c.decode(Bool.self, forKey: .bleKeepaliveEnabled)) ?? true
         self.bleIntervalSeconds = (try? c.decode(Double.self, forKey: .bleIntervalSeconds)) ?? 8.0
         self.trustedPeers = (try? c.decode([String: String].self, forKey: .trustedPeers)) ?? [:]
-        // S1-12: keep link.trustedPeerIDs synchronized with persisted trustedPeers map
-        if !self.trustedPeers.isEmpty && self.link.trustedPeerIDs.isEmpty {
-            self.link.trustedPeerIDs = Set(self.trustedPeers.keys)
+        self.legacyMigrationReason = try? c.decodeIfPresent(LegacyMigrationReason.self, forKey: .legacyMigrationReason)
+        // S1-12 + N08: keep link.trustedPeerIDs synchronized and free of revoked peers
+        let combinedTrusted = Set(self.trustedPeers.keys).union(self.link.trustedPeerIDs)
+        self.link.trustedPeerIDs = combinedTrusted.subtracting(self.link.revokedPeerIDs)
+        for revoked in self.link.revokedPeerIDs {
+            self.trustedPeers.removeValue(forKey: revoked)
         }
     }
 
@@ -116,8 +123,28 @@ struct AppSettings: Codable, Equatable {
             warning = "钥匙串读取失败（OSStatus \(status)），请解锁本机钥匙串后重启或重新输入配对码"
         }
 
-        // F10: Enforce cryptographic peer identity by default in app builds
+        // F10 + F08: Enforce cryptographic peer identity unconditionally in protocol v3
         loaded.link.requireCryptographicPeerIdentity = true
+
+        // N01 fix: Evaluate legacy non-`pk-` authorization migration!
+        // Normal default users (no legacy revoked IDs & requireTrustedPeersOnly == false) upgrade silently with ZERO friction!
+        let allTrustedIDs = Set(loaded.trustedPeers.keys).union(loaded.link.trustedPeerIDs)
+        switch LegacyIdentityMigration.evaluate(
+            trustedPeerIDs: allTrustedIDs,
+            revokedPeerIDs: loaded.link.revokedPeerIDs,
+            requireTrustedPeersOnly: loaded.link.requireTrustedPeersOnly
+        ) {
+        case .locked(let reason):
+            loaded.link.legacyIdentityMigrationRequired = true
+            loaded.legacyMigrationReason = reason
+        case .unlocked(let validTrustedIDs):
+            loaded.link.legacyIdentityMigrationRequired = false
+            loaded.legacyMigrationReason = nil
+            // Silently prune obsolete non-cryptographic entries for zero-friction normal upgrades
+            loaded.trustedPeers = loaded.trustedPeers.filter { validTrustedIDs.contains($0.key) }
+            loaded.link.trustedPeerIDs = validTrustedIDs.subtracting(loaded.link.revokedPeerIDs)
+        }
+
         loaded.schemaVersion = currentSchemaVersion
         // Keychain already saved above if needed; only persist scrubbed non-secret settings to UserDefaults
         _ = loaded.save(persistPairingCodeToKeychain: false)
@@ -132,9 +159,12 @@ struct AppSettings: Codable, Equatable {
             keychainStatus = KeychainHelper.savePairingCode(link.pairingCode)
         }
         var copy = self
-        // S1-16 fix: unconditionally scrub pairingCode before writing UserDefaults JSON!
+        // S1-16 + N08 fix: unconditionally scrub pairingCode AND keep trusted/revoked sets disjoint!
         copy.link.pairingCode = ""
-        copy.link.trustedPeerIDs = Set(copy.trustedPeers.keys)
+        for revoked in copy.link.revokedPeerIDs {
+            copy.trustedPeers.removeValue(forKey: revoked)
+        }
+        copy.link.trustedPeerIDs = Set(copy.trustedPeers.keys).subtracting(copy.link.revokedPeerIDs)
         copy.schemaVersion = Self.currentSchemaVersion
         if let data = try? JSONEncoder().encode(copy) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)

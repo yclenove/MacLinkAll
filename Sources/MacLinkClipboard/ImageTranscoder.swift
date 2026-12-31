@@ -109,4 +109,19 @@ public enum ImageTranscoder {
         guard data.count >= sig.count else { return false }
         return [UInt8](data.prefix(sig.count)) == sig
     }
+
+    /// N09: Detects actual container format from image header bytes rather than trusting declared pasteboard UTI.
+    public static func detectFormat(_ data: Data) -> (mime: String, fileExtension: String)? {
+        if isPNG(data) {
+            return ("image/png", "png")
+        }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let typeID = CGImageSourceGetType(source) as String?,
+              let ut = UTType(typeID) else {
+            return nil
+        }
+        let mime = ut.preferredMIMEType ?? "application/octet-stream"
+        let ext = ut.preferredFilenameExtension ?? "img"
+        return (mime, ext)
+    }
 }

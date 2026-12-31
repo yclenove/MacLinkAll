@@ -11,7 +11,7 @@ import MacLinkNetwork
 import MacLinkProtocol
 import ServiceManagement
 
-enum PersistentAlertCategory: Equatable {
+enum PersistentAlertCategory: Equatable, Hashable {
     case keychain
     case transfer
     case continuity
@@ -39,18 +39,21 @@ final class AppController: ObservableObject {
     @Published var interfaces: [LocalInterfaceInfo] = []
     @Published var history: [ClipboardHistoryItem] = []
     @Published var toastMessage: String?
-    /// S2 + S0-A + F19: Categorized persistent error/warning banner that does NOT auto-dismiss after 5s!
+    /// S2 + S0-A + F19: Categorized persistent alerts stored independently per category so no unread error is ever clobbered!
     @Published var persistentAlertMessage: String?
     @Published var persistentAlertCategory: PersistentAlertCategory?
+    @Published var hiddenAlertCount: Int = 0
+    @Published var identityPersistenceLocked: Bool = false
     @Published var launchAtLogin: Bool = false
     @Published var remotePeerStatus: PeerStatusPayload?
     @Published var selectedTab: Int = 0
     @Published var activeFileDropCount: Int = 0
 
-    let localIdentity: PeerIdentity
+    @Published private(set) var localIdentity: PeerIdentity
     let appVersionLabel: String
 
-    private let deviceSigningKey: Curve25519.Signing.PrivateKey
+    private var deviceSigningKey: Curve25519.Signing.PrivateKey?
+    private let concealedPolicy: ConcealedPolicyState
     private let linkManager: LinkManager
     private let bleService = BLEKeepaliveService()
     private let clipboardEngine: ClipboardEngine
@@ -59,7 +62,10 @@ final class AppController: ObservableObject {
     private let fileWorkQueue = DispatchQueue(label: "com.maclinkall.filedrop", qos: .userInitiated)
     private var activeDropIDs: Set<UUID> = []
     private var pendingDropTimers: [UUID: Task<Void, Never>] = [:]
+    private var persistentAlertsByCategory: [PersistentAlertCategory: String] = [:]
     private var toastClearTask: Task<Void, Never>?
+
+    private static let alertPriorityOrder: [PersistentAlertCategory] = [.keychain, .transfer, .continuity, .general]
 
     var onIconStateChanged: ((ConnectionState) -> Void)?
     var onAlertStateChanged: ((Bool) -> Void)?
@@ -71,27 +77,47 @@ final class AppController: ObservableObject {
 
     init() {
         var (loaded, kcWarn) = AppSettings.load()
-        // F10: Load or create persistent Keychain-backed Ed25519 device identity signing key!
-        let (signingKey, idWarn) = KeychainHelper.loadOrCreateDeviceSigningKey()
-        self.deviceSigningKey = signingKey
-        let pubRaw = signingKey.publicKey.rawRepresentation
-        let cryptoPeerID = PairingCrypto.peerID(fromIdentityPublicKey: pubRaw)
-        if loaded.localPeerID != cryptoPeerID {
-            loaded.localPeerID = cryptoPeerID
-            _ = loaded.save(persistPairingCodeToKeychain: false)
+        let deviceName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+        let osVer = ProcessInfo.processInfo.operatingSystemVersionString
+        let sharedConcealedPolicy = ConcealedPolicyState(enabled: loaded.clipboard.syncConcealedPasswords)
+        self.concealedPolicy = sharedConcealedPolicy
+
+        // F10 fix: Fail closed if Keychain device signing key cannot be loaded or persisted (NEVER use ephemeral identity!)
+        let loadedKey: Curve25519.Signing.PrivateKey?
+        let idWarn: String?
+        let effectivePeerID: String
+        let pubRaw: Data?
+
+        switch KeychainHelper.loadOrCreateDeviceSigningKey() {
+        case .loaded(let key):
+            loadedKey = key
+            idWarn = nil
+            let pub = key.publicKey.rawRepresentation
+            let cryptoPeerID = PairingCrypto.peerID(fromIdentityPublicKey: pub)
+            effectivePeerID = cryptoPeerID
+            pubRaw = pub
+            if loaded.localPeerID != cryptoPeerID {
+                loaded.localPeerID = cryptoPeerID
+                _ = loaded.save(persistPairingCodeToKeychain: false)
+            }
+        case .failed(let reason):
+            loadedKey = nil
+            idWarn = reason
+            effectivePeerID = loaded.localPeerID
+            pubRaw = nil
         }
 
+        self.deviceSigningKey = loadedKey
+        self.identityPersistenceLocked = (loadedKey == nil)
         self.settings = loaded
         self.draftPairingCode = loaded.link.pairingCode
         self.draftManualPeerHost = loaded.link.manualPeerHost
 
-        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.5"
+        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.6"
         self.appVersionLabel = "v\(shortVer)"
 
-        let deviceName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
-        let osVer = ProcessInfo.processInfo.operatingSystemVersionString
         let identity = PeerIdentity(
-            peerID: cryptoPeerID,
+            peerID: effectivePeerID,
             deviceName: deviceName,
             osVersion: osVer,
             identityPublicKey: pubRaw
@@ -100,15 +126,21 @@ final class AppController: ObservableObject {
         self.linkManager = LinkManager(
             localIdentity: identity,
             config: loaded.link,
-            deviceSigningKey: signingKey,
-            concealedSyncEnabled: loaded.clipboard.syncConcealedPasswords
+            deviceSigningKey: loadedKey,
+            identityLockReason: idWarn,
+            concealedSyncEnabled: loaded.clipboard.syncConcealedPasswords,
+            concealedPolicy: sharedConcealedPolicy
         )
-        self.clipboardEngine = ClipboardEngine(localPeerID: cryptoPeerID, settings: loaded.clipboard)
+        self.clipboardEngine = ClipboardEngine(
+            localPeerID: effectivePeerID,
+            settings: loaded.clipboard,
+            concealedPolicy: sharedConcealedPolicy
+        )
         self.launchAtLogin = (SMAppService.mainApp.status == .enabled)
-        if let alert = kcWarn ?? idWarn {
-            self.persistentAlertMessage = alert
-            self.persistentAlertCategory = .keychain
+        if let alert = idWarn ?? kcWarn {
+            persistentAlertsByCategory[.keychain] = alert
         }
+        syncDisplayedPersistentAlert()
 
         wireCallbacks()
         refreshSystemStateAsync()
@@ -163,8 +195,9 @@ final class AppController: ObservableObject {
     }
 
     func saveAndApplySettings() {
-        // S0-03 + F14: apply clipboard & policy immediately; hot policy updates NEVER tear down healthy connections!
-        settings.link.trustedPeerIDs = Set(settings.trustedPeers.keys)
+        // S0-03 + F14 + N01: apply clipboard & policy immediately; re-evaluate migration status when strict allowlist toggles
+        settings.link.trustedPeerIDs = Set(settings.trustedPeers.keys).subtracting(settings.link.revokedPeerIDs)
+        reEvaluateLegacyMigrationLockIfNeeded()
         clipboardEngine.settings = settings.clipboard
         linkManager.setConcealedSyncEnabled(settings.clipboard.syncConcealedPasswords)
         linkManager.updateConfig(settings.link)
@@ -174,31 +207,40 @@ final class AppController: ObservableObject {
         _ = settings.save(persistPairingCodeToKeychain: false)
     }
 
-    /// F03 + F19 fix: NEVER clears `revokedPeerIDs` when saving pairing code; verifies Keychain save before updating active config;
-    /// clears ONLY `.keychain` persistent alert on success!
+    /// F03 + N03 + N01 + F19 fix: Strictly persist pairingCode to Keychain FIRST; on failure, keep old runtime & persisted config untouched!
+    /// Never clears `revokedPeerIDs` unless user genuinely rotated to a different pairing code!
     func applyDraftPairingCode() {
-        let trimmed = draftPairingCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = PairingCrypto.normalizedPairingCode(draftPairingCode)
         guard !trimmed.isEmpty else {
             showToast("配对码不能为空")
             return
         }
         let status = KeychainHelper.savePairingCode(trimmed)
+        guard status == errSecSuccess else {
+            setPersistentAlert("钥匙串保存失败（OSStatus \(status)），原配对码与当前连接配置保持未变，请修复钥匙串访问权限后重试", category: .keychain)
+            return
+        }
+        let didRotateCode = !trimmed.utf8.elementsEqual(settings.link.pairingCode.utf8)
         settings.link.pairingCode = trimmed
-        settings.link.trustedPeerIDs = Set(settings.trustedPeers.keys)
         draftPairingCode = trimmed
+        // N01: Rotating to a genuinely NEW pairing code resolves legacy revoked-peer migration lock safely!
+        if didRotateCode && settings.link.legacyIdentityMigrationRequired && settings.legacyMigrationReason == .legacyRevokedPeers {
+            settings.link.revokedPeerIDs = settings.link.revokedPeerIDs.filter { PairingCrypto.isCryptographicPeerID($0) }
+            settings.link.legacyIdentityMigrationRequired = false
+            settings.legacyMigrationReason = nil
+            reEvaluateLegacyMigrationLockIfNeeded()
+        }
+        settings.link.trustedPeerIDs = Set(settings.trustedPeers.keys).subtracting(settings.link.revokedPeerIDs)
         _ = settings.save(persistPairingCodeToKeychain: false)
         clipboardEngine.settings = settings.clipboard
         linkManager.setConcealedSyncEnabled(settings.clipboard.syncConcealedPasswords)
         linkManager.updateConfig(settings.link)
-        if status == errSecSuccess {
-            dismissPersistentAlert(matching: .keychain)
-            showToast("配对码已安全存入钥匙串并重连")
-        } else {
-            setPersistentAlert("钥匙串保存失败（OSStatus \(status)），本次仅内存生效，重启前请修复钥匙串访问权限", category: .keychain)
-        }
+        dismissPersistentAlert(matching: .keychain)
+        showToast("配对码已安全存入钥匙串并重连")
     }
 
-    /// F03 fix: NEVER clears `revokedPeerIDs`; only mutates active pairingCode after Keychain persistence succeeds!
+    /// F03 + N01 fix: NEVER clears `revokedPeerIDs` (except obsolete non-`pk-` entries upon genuine rotation);
+    /// only mutates active pairingCode after Keychain persistence succeeds!
     func generateNewPairingCode() {
         let code = AppSettings.generatePairingCode()
         let status = KeychainHelper.savePairingCode(code)
@@ -208,10 +250,82 @@ final class AppController: ObservableObject {
         }
         draftPairingCode = code
         settings.link.pairingCode = code
+        if settings.link.legacyIdentityMigrationRequired && settings.legacyMigrationReason == .legacyRevokedPeers {
+            settings.link.revokedPeerIDs = settings.link.revokedPeerIDs.filter { PairingCrypto.isCryptographicPeerID($0) }
+            settings.link.legacyIdentityMigrationRequired = false
+            settings.legacyMigrationReason = nil
+            reEvaluateLegacyMigrationLockIfNeeded()
+        }
         _ = settings.save(persistPairingCodeToKeychain: false)
         linkManager.updateConfig(settings.link)
         copyPairingCodeToClipboard()
         dismissPersistentAlert(matching: .keychain)
+    }
+
+    /// N01: One-click resolution for legacy migration banner — rotates pairing code first (fail-closed if Keychain fails).
+    func completeLegacyMigrationByRotatingCode() {
+        let code = AppSettings.generatePairingCode()
+        let status = KeychainHelper.savePairingCode(code)
+        guard status == errSecSuccess else {
+            setPersistentAlert("新配对码写入钥匙串失败（OSStatus \(status)），迁移锁定保持开启", category: .keychain)
+            return
+        }
+        draftPairingCode = code
+        settings.link.pairingCode = code
+        settings.link.revokedPeerIDs = settings.link.revokedPeerIDs.filter { PairingCrypto.isCryptographicPeerID($0) }
+        settings.trustedPeers = settings.trustedPeers.filter { PairingCrypto.isCryptographicPeerID($0.key) }
+        settings.link.trustedPeerIDs = Set(settings.trustedPeers.keys).subtracting(settings.link.revokedPeerIDs)
+        settings.link.legacyIdentityMigrationRequired = false
+        settings.legacyMigrationReason = nil
+        _ = settings.save(persistPairingCodeToKeychain: false)
+        linkManager.updateConfig(settings.link)
+        copyPairingCodeToClipboard()
+        dismissPersistentAlert(matching: .keychain)
+        showToast("已完成升级迁移并轮换新配对码")
+    }
+
+    /// N01: Explicit user confirmation to dismiss legacy non-fingerprint migration lock without rotating pairing code.
+    func acknowledgeAndClearLegacyMigration() {
+        if settings.legacyMigrationReason == .legacyRevokedPeers {
+            settings.link.revokedPeerIDs = settings.link.revokedPeerIDs.filter { PairingCrypto.isCryptographicPeerID($0) }
+        }
+        if settings.legacyMigrationReason == .legacyStrictAllowlist {
+            settings.trustedPeers = settings.trustedPeers.filter { PairingCrypto.isCryptographicPeerID($0.key) }
+            settings.link.trustedPeerIDs = Set(settings.trustedPeers.keys).subtracting(settings.link.revokedPeerIDs)
+        }
+        settings.link.legacyIdentityMigrationRequired = false
+        settings.legacyMigrationReason = nil
+        reEvaluateLegacyMigrationLockIfNeeded()
+        _ = settings.save(persistPairingCodeToKeychain: false)
+        linkManager.updateConfig(settings.link)
+        showToast("已解除旧版迁移锁定")
+    }
+
+    /// F10: Allows recovering from a locked Keychain at startup without restarting the app.
+    func retryLoadDeviceIdentity() {
+        switch KeychainHelper.loadOrCreateDeviceSigningKey() {
+        case .loaded(let key):
+            self.deviceSigningKey = key
+            self.identityPersistenceLocked = false
+            let pub = key.publicKey.rawRepresentation
+            let cryptoPeerID = PairingCrypto.peerID(fromIdentityPublicKey: pub)
+            let identity = PeerIdentity(
+                peerID: cryptoPeerID,
+                deviceName: localIdentity.deviceName,
+                osVersion: localIdentity.osVersion,
+                identityPublicKey: pub
+            )
+            self.localIdentity = identity
+            if settings.localPeerID != cryptoPeerID {
+                settings.localPeerID = cryptoPeerID
+                _ = settings.save(persistPairingCodeToKeychain: false)
+            }
+            dismissPersistentAlert(matching: .keychain)
+            linkManager.unlockWithDeviceIdentity(identity: identity, signingKey: key)
+            showToast("已读取设备身份密钥并恢复网络服务")
+        case .failed(let reason):
+            setPersistentAlert(reason, category: .keychain)
+        }
     }
 
     /// S0-05: routes through `clipboardEngine.writeLocalOnlySecret` so pairing code NEVER enters history or sync
@@ -249,6 +363,11 @@ final class AppController: ObservableObject {
         if status == errSecSuccess {
             settings.link.pairingCode = newCode
             draftPairingCode = newCode
+            // Rotating code resolves any legacy non-`pk-` migration lock cleanly while keeping cryptographic revocations
+            settings.link.revokedPeerIDs = settings.link.revokedPeerIDs.filter { PairingCrypto.isCryptographicPeerID($0) }
+            settings.link.legacyIdentityMigrationRequired = false
+            settings.legacyMigrationReason = nil
+            reEvaluateLegacyMigrationLockIfNeeded()
             _ = settings.save(persistPairingCodeToKeychain: false)
             linkManager.updateConfig(settings.link)
             dismissPersistentAlert(matching: .keychain)
@@ -261,6 +380,7 @@ final class AppController: ObservableObject {
 
     func clearRevokedPeers() {
         settings.link.revokedPeerIDs.removeAll()
+        reEvaluateLegacyMigrationLockIfNeeded()
         _ = settings.save(persistPairingCodeToKeychain: false)
         linkManager.updateConfig(settings.link)
         showToast("已清空设备吊销名单，允许重新配对")
@@ -286,6 +406,10 @@ final class AppController: ObservableObject {
     }
 
     func reconnectNow() {
+        if identityPersistenceLocked {
+            retryLoadDeviceIdentity()
+            return
+        }
         linkManager.reconnectNow()
         showToast("正在重新连接对端 Mac…")
     }
@@ -470,20 +594,58 @@ final class AppController: ObservableObject {
         }
     }
 
+    /// F19 fix: Store alerts independently per category so a Keychain error/dismiss NEVER drops an unread transfer failure!
     func setPersistentAlert(_ message: String, category: PersistentAlertCategory = .general) {
-        persistentAlertMessage = message
-        persistentAlertCategory = category
-        onAlertStateChanged?(true)
+        persistentAlertsByCategory[category] = message
+        syncDisplayedPersistentAlert()
     }
 
-    /// F19 fix: Optionally clear only alerts matching a specific category so Keychain actions NEVER wipe unread transfer errors!
     func dismissPersistentAlert(matching category: PersistentAlertCategory? = nil) {
-        if let category, persistentAlertCategory != category {
-            return
+        if let category {
+            persistentAlertsByCategory.removeValue(forKey: category)
+        } else if let current = persistentAlertCategory {
+            persistentAlertsByCategory.removeValue(forKey: current)
         }
-        persistentAlertMessage = nil
-        persistentAlertCategory = nil
-        onAlertStateChanged?(false)
+        syncDisplayedPersistentAlert()
+    }
+
+    private func syncDisplayedPersistentAlert() {
+        var nextCat: PersistentAlertCategory? = nil
+        var nextMsg: String? = nil
+        for cat in Self.alertPriorityOrder {
+            if let msg = persistentAlertsByCategory[cat] {
+                nextCat = cat
+                nextMsg = msg
+                break
+            }
+        }
+        persistentAlertCategory = nextCat
+        persistentAlertMessage = nextMsg
+        hiddenAlertCount = max(0, persistentAlertsByCategory.count - (nextMsg == nil ? 0 : 1))
+        onAlertStateChanged?(!persistentAlertsByCategory.isEmpty)
+    }
+
+    private func reEvaluateLegacyMigrationLockIfNeeded() {
+        let allTrustedIDs = Set(settings.trustedPeers.keys).union(settings.link.trustedPeerIDs)
+        switch LegacyIdentityMigration.evaluate(
+            trustedPeerIDs: allTrustedIDs,
+            revokedPeerIDs: settings.link.revokedPeerIDs,
+            requireTrustedPeersOnly: settings.link.requireTrustedPeersOnly
+        ) {
+        case .locked(let reason):
+            settings.link.legacyIdentityMigrationRequired = true
+            settings.legacyMigrationReason = reason
+        case .unlocked:
+            if settings.legacyMigrationReason == .legacyStrictAllowlist && !settings.link.requireTrustedPeersOnly {
+                settings.link.legacyIdentityMigrationRequired = false
+                settings.legacyMigrationReason = nil
+            } else if settings.link.legacyIdentityMigrationRequired == false {
+                settings.legacyMigrationReason = nil
+            } else {
+                settings.link.legacyIdentityMigrationRequired = false
+                settings.legacyMigrationReason = nil
+            }
+        }
     }
 
     // MARK: - Wiring & Private Helpers
@@ -510,8 +672,17 @@ final class AppController: ObservableObject {
     private func wireCallbacks() {
         linkManager.delegate = self
 
-        clipboardEngine.onOutboundReady = { [weak self] outbound in
-            self?.linkManager.sendClipboard(offer: outbound.offer, source: outbound.source, expectedPeerID: outbound.targetPeerID)
+        clipboardEngine.onOutboundReady = { [weak self] outbound, onResult in
+            guard let self else {
+                onResult(.rejected("应用已退出"))
+                return
+            }
+            self.linkManager.sendClipboard(
+                offer: outbound.offer,
+                source: outbound.source,
+                expectedPeerID: outbound.targetPeerID,
+                onResult: onResult
+            )
         }
         clipboardEngine.onHistoryChanged = { [weak self] items in
             self?.history = items
@@ -571,12 +742,13 @@ final class AppController: ObservableObject {
     private func handleIncomingFileDrop(_ drop: ReceivedFileDrop) {
         let maxPayloadBytes = UInt64(settings.clipboard.maxArchiveMB) * 1024 * 1024
         let authedSenderPeerID = drop.authenticatedPeerID
+        let readyFileLease = drop.readyFileLease
         fileWorkQueue.async { [weak self] in
-            guard let self else {
+            defer {
                 try? FileManager.default.removeItem(at: drop.archiveURL)
-                return
+                readyFileLease?.release()
             }
-            defer { try? FileManager.default.removeItem(at: drop.archiveURL) }
+            guard let self else { return }
 
             let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
             let formatter = DateFormatter()
@@ -624,9 +796,16 @@ extension AppController: LinkManagerDelegate {
     nonisolated func linkManager(_ manager: LinkManager, didUpdateState state: ConnectionState) {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            self.connectionState = state
-            self.onIconStateChanged?(state)
             if case .connected(let peerID, let peerName, _, _, _) = state {
+                // N08 fix: Ignore stale queued `.connected` notifications for revoked, migration-locked, or superseded peers!
+                guard !self.settings.link.legacyIdentityMigrationRequired,
+                      !self.settings.link.revokedPeerIDs.contains(peerID),
+                      self.linkManager.activeConnectionSummary?.peerID == peerID,
+                      (!self.settings.link.requireTrustedPeersOnly || self.settings.link.trustedPeerIDs.contains(peerID)) else {
+                    return
+                }
+                self.connectionState = state
+                self.onIconStateChanged?(state)
                 if self.settings.trustedPeers[peerID] != peerName || !self.settings.link.trustedPeerIDs.contains(peerID) {
                     self.settings.trustedPeers[peerID] = peerName
                     self.settings.link.trustedPeerIDs.insert(peerID)
@@ -635,7 +814,10 @@ extension AppController: LinkManagerDelegate {
                     self.linkManager.updateConfig(self.settings.link)
                 }
                 self.broadcastLocalStatus()
+                return
             }
+            self.connectionState = state
+            self.onIconStateChanged?(state)
         }
     }
 
@@ -646,18 +828,24 @@ extension AppController: LinkManagerDelegate {
     }
 
     nonisolated func linkManager(_ manager: LinkManager, didReceiveClipboard transfer: ReceivedClipboardTransfer) {
-        let lease = transfer.memoryLease
+        let memLease = transfer.memoryLease
+        let fileLease = transfer.readyFileLease
         Task { @MainActor [weak self] in
             guard let self else {
-                lease?.release()
+                memLease?.release()
+                fileLease?.release()
                 return
             }
-            // F06 fix: pass memory lease release callback down through ClipboardEngine async worker!
+            // F06 + F12 + N06 fix: hold memory/ready-file leases until FINAL commit/unpack finishes AND pass captured concealed epoch!
             self.clipboardEngine.applyRemoteTransfer(
                 offer: transfer.offer,
                 hlc: transfer.hlc,
                 payload: transfer.payload,
-                onPayloadConsumed: { lease?.release() }
+                capturedConcealedEpoch: transfer.capturedConcealedEpoch,
+                onPayloadConsumed: {
+                    memLease?.release()
+                    fileLease?.release()
+                }
             )
         }
     }

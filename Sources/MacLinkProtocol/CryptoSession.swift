@@ -76,7 +76,7 @@ public enum PairingCrypto {
         guard !normalized.isEmpty else {
             throw MacLinkError.authenticationFailed
         }
-        var material = Data("MacLinkAll-v1-Pairing:".utf8)
+        var material = Data("MacLinkAll-v3-Pairing:".utf8)
         material.append(Data(normalized.utf8))
         let digest = SHA256.hash(data: material)
         return SymmetricKey(data: digest)
@@ -102,6 +102,15 @@ public enum PairingCrypto {
         return "pk-\(digest.prefix(24))"
     }
 
+    /// N01: Strictly checks whether a peerID matches the v0.1.5+/protocol-v3 Ed25519 fingerprint format (`pk-` + 24 lowercase hex chars).
+    public static func isCryptographicPeerID(_ id: String) -> Bool {
+        guard id.hasPrefix("pk-"), id.count == 27 else { return false }
+        let suffix = id.dropFirst(3)
+        return suffix.utf8.allSatisfy { byte in
+            (byte >= 0x30 && byte <= 0x39) || (byte >= 0x61 && byte <= 0x66)
+        }
+    }
+
     public static func generateDeviceSigningKey() -> Curve25519.Signing.PrivateKey {
         Curve25519.Signing.PrivateKey()
     }
@@ -109,8 +118,11 @@ public enum PairingCrypto {
     public static func makeClientInit(
         identity: PeerIdentity,
         pairingCode: String,
-        signingKey: Curve25519.Signing.PrivateKey? = nil
+        signingKey: Curve25519.Signing.PrivateKey
     ) throws -> (message: HandshakeInitMessage, privateKey: Curve25519.KeyAgreement.PrivateKey) {
+        guard identity.protocolVersion == MacLinkConstants.protocolVersion else {
+            throw MacLinkError.unsupportedProtocolVersion(identity.protocolVersion)
+        }
         let pairingKey = try derivePairingKey(from: pairingCode)
         let privateKey = Curve25519.KeyAgreement.PrivateKey()
         let publicKeyData = privateKey.publicKey.rawRepresentation
@@ -123,15 +135,12 @@ public enum PairingCrypto {
         )
         let mac = Data(HMAC<SHA256>.authenticationCode(for: authInput, using: pairingKey))
 
-        var sig: Data? = nil
-        if let signingKey {
-            let pubRaw = signingKey.publicKey.rawRepresentation
-            guard identity.identityPublicKey == pubRaw,
-                  identity.peerID == peerID(fromIdentityPublicKey: pubRaw) else {
-                throw MacLinkError.cryptoFailure("Local identity does not match Ed25519 signing key")
-            }
-            sig = try signingKey.signature(for: authInput)
+        let pubRaw = signingKey.publicKey.rawRepresentation
+        guard identity.identityPublicKey == pubRaw,
+              identity.peerID == peerID(fromIdentityPublicKey: pubRaw) else {
+            throw MacLinkError.cryptoFailure("Local identity does not match Ed25519 signing key")
         }
+        let sig = try signingKey.signature(for: authInput)
 
         let msg = HandshakeInitMessage(
             identity: identity,
@@ -147,9 +156,14 @@ public enum PairingCrypto {
         _ clientMsg: HandshakeInitMessage,
         serverIdentity: PeerIdentity,
         pairingCode: String,
-        serverSigningKey: Curve25519.Signing.PrivateKey? = nil,
-        requireCryptographicIdentity: Bool = false
+        serverSigningKey: Curve25519.Signing.PrivateKey
     ) throws -> (message: HandshakeAcceptMessage, session: EncryptedSession) {
+        guard clientMsg.identity.protocolVersion == MacLinkConstants.protocolVersion else {
+            throw MacLinkError.unsupportedProtocolVersion(clientMsg.identity.protocolVersion)
+        }
+        guard serverIdentity.protocolVersion == MacLinkConstants.protocolVersion else {
+            throw MacLinkError.unsupportedProtocolVersion(serverIdentity.protocolVersion)
+        }
         guard clientMsg.clientNonce.count == 16,
               clientMsg.ephemeralPublicKey.count == 32 else {
             throw MacLinkError.invalidPayload("Malformed handshake init key or nonce")
@@ -168,12 +182,11 @@ public enum PairingCrypto {
             throw MacLinkError.authenticationFailed
         }
 
-        // F10: Cryptographically verify Ed25519 device identity & peerID fingerprint binding!
+        // F08 + F10: Protocol v3 unconditionally requires Ed25519 device identity & peerID fingerprint binding!
         try verifyIdentitySignature(
             identity: clientMsg.identity,
             signature: clientMsg.identitySignature,
-            transcript: expectedInput,
-            required: requireCryptographicIdentity
+            transcript: expectedInput
         )
 
         let clientPublicKey: Curve25519.KeyAgreement.PublicKey
@@ -203,15 +216,12 @@ public enum PairingCrypto {
         )
         let serverTag = Data(HMAC<SHA256>.authenticationCode(for: serverAuthInput, using: pairingKey))
 
-        var serverSig: Data? = nil
-        if let serverSigningKey {
-            let pubRaw = serverSigningKey.publicKey.rawRepresentation
-            guard serverIdentity.identityPublicKey == pubRaw,
-                  serverIdentity.peerID == peerID(fromIdentityPublicKey: pubRaw) else {
-                throw MacLinkError.cryptoFailure("Server identity does not match Ed25519 signing key")
-            }
-            serverSig = try serverSigningKey.signature(for: serverAuthInput)
+        let pubRaw = serverSigningKey.publicKey.rawRepresentation
+        guard serverIdentity.identityPublicKey == pubRaw,
+              serverIdentity.peerID == peerID(fromIdentityPublicKey: pubRaw) else {
+            throw MacLinkError.cryptoFailure("Server identity does not match Ed25519 signing key")
         }
+        let serverSig = try serverSigningKey.signature(for: serverAuthInput)
 
         let acceptMsg = HandshakeAcceptMessage(
             identity: serverIdentity,
@@ -233,9 +243,11 @@ public enum PairingCrypto {
         acceptMsg: HandshakeAcceptMessage,
         clientPrivateKey: Curve25519.KeyAgreement.PrivateKey,
         clientNonce: Data,
-        pairingCode: String,
-        requireCryptographicIdentity: Bool = false
+        pairingCode: String
     ) throws -> EncryptedSession {
+        guard acceptMsg.identity.protocolVersion == MacLinkConstants.protocolVersion else {
+            throw MacLinkError.unsupportedProtocolVersion(acceptMsg.identity.protocolVersion)
+        }
         guard acceptMsg.serverNonce.count == 16,
               acceptMsg.ephemeralPublicKey.count == 32 else {
             throw MacLinkError.invalidPayload("Malformed handshake accept key or nonce")
@@ -255,12 +267,11 @@ public enum PairingCrypto {
             throw MacLinkError.authenticationFailed
         }
 
-        // F10: Cryptographically verify server Ed25519 device identity & peerID fingerprint binding!
+        // F08 + F10: Protocol v3 unconditionally requires server Ed25519 device identity & peerID fingerprint binding!
         try verifyIdentitySignature(
             identity: acceptMsg.identity,
             signature: acceptMsg.identitySignature,
-            transcript: expectedServerInput,
-            required: requireCryptographicIdentity
+            transcript: expectedServerInput
         )
 
         let serverPublicKey: Curve25519.KeyAgreement.PublicKey
@@ -288,14 +299,8 @@ public enum PairingCrypto {
     private static func verifyIdentitySignature(
         identity: PeerIdentity,
         signature: Data?,
-        transcript: Data,
-        required: Bool
+        transcript: Data
     ) throws {
-        let hasPub = (identity.identityPublicKey != nil)
-        let hasSig = (signature != nil)
-        if !required && !hasPub && !hasSig {
-            return
-        }
         guard let pubData = identity.identityPublicKey,
               let sigData = signature,
               pubData.count == 32,
@@ -356,13 +361,13 @@ public enum PairingCrypto {
         let c2s = sharedSecret.hkdfDerivedSymmetricKey(
             using: SHA256.self,
             salt: salt,
-            sharedInfo: Data("MacLinkAll-v1-C2S".utf8),
+            sharedInfo: Data("MacLinkAll-v3-C2S".utf8),
             outputByteCount: 32
         )
         let s2c = sharedSecret.hkdfDerivedSymmetricKey(
             using: SHA256.self,
             salt: salt,
-            sharedInfo: Data("MacLinkAll-v1-S2C".utf8),
+            sharedInfo: Data("MacLinkAll-v3-S2C".utf8),
             outputByteCount: 32
         )
         return (c2s, s2c)

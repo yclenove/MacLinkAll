@@ -12,6 +12,12 @@ enum KeychainReadResult {
     case failed(OSStatus)
 }
 
+/// F10: Fail-closed device identity load result — NEVER falls back to an ephemeral Ed25519 key!
+enum DeviceIdentityLoadResult {
+    case loaded(Curve25519.Signing.PrivateKey)
+    case failed(String)
+}
+
 enum KeychainHelper {
     private static let service = "dev.maclinkall.pairing"
     private static let account = "default-pairing-code"
@@ -60,8 +66,9 @@ enum KeychainHelper {
         return SecItemAdd(addQuery as CFDictionary, nil)
     }
 
-    /// F10: Persists a hardware-local Ed25519 device signing key in Keychain so peerIDs are cryptographically unforgeable.
-    static func loadOrCreateDeviceSigningKey() -> (key: Curve25519.Signing.PrivateKey, warning: String?) {
+    /// F10 fix: Persists a hardware-local Ed25519 device signing key in Keychain so peerIDs are cryptographically unforgeable.
+    /// Fails closed on read/write errors (and retries read ONCE on concurrent `errSecDuplicateItem`) instead of inventing ephemeral identities!
+    static func loadOrCreateDeviceSigningKey() -> DeviceIdentityLoadResult {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: identityService,
@@ -71,17 +78,16 @@ enum KeychainHelper {
         ]
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecSuccess,
-           let raw = result as? Data,
-           let existing = try? Curve25519.Signing.PrivateKey(rawRepresentation: raw) {
-            return (existing, nil)
+        if status == errSecSuccess {
+            guard let raw = result as? Data,
+                  let existing = try? Curve25519.Signing.PrivateKey(rawRepresentation: raw) else {
+                return .failed("设备身份密钥已损坏，已锁定网络同步以防误生成临时身份")
+            }
+            return .loaded(existing)
         }
         if status != errSecItemNotFound {
-            // Do NOT overwrite an unreadable Keychain identity key; use ephemeral key for this session & alert user
-            return (
-                Curve25519.Signing.PrivateKey(),
-                "设备身份密钥读取失败（OSStatus \(status)），本次会话使用临时加密身份，请解锁本机钥匙串"
-            )
+            // Do NOT overwrite an unreadable Keychain identity key or fall back to an ephemeral key!
+            return .failed("设备身份密钥读取失败（OSStatus \(status)），已锁定网络同步，请解锁本机钥匙串后重试")
         }
         let fresh = Curve25519.Signing.PrivateKey()
         let addQuery: [String: Any] = [
@@ -92,12 +98,20 @@ enum KeychainHelper {
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-        if addStatus != errSecSuccess {
-            return (
-                fresh,
-                "设备身份密钥写入钥匙串受限（OSStatus \(addStatus)），本次会话仅内存生效"
-            )
+        if addStatus == errSecSuccess {
+            return .loaded(fresh)
         }
-        return (fresh, nil)
+        if addStatus == errSecDuplicateItem {
+            // Concurrent launch race: another instance created the item first -> re-read ONCE!
+            var retryResult: AnyObject?
+            let retryStatus = SecItemCopyMatching(query as CFDictionary, &retryResult)
+            if retryStatus == errSecSuccess,
+               let raw = retryResult as? Data,
+               let existing = try? Curve25519.Signing.PrivateKey(rawRepresentation: raw) {
+                return .loaded(existing)
+            }
+            return .failed("设备身份密钥并发读取失败（OSStatus \(retryStatus)），已锁定网络同步，请解锁本机钥匙串后重试")
+        }
+        return .failed("设备身份密钥写入钥匙串失败（OSStatus \(addStatus)），已锁定网络同步以防产生临时设备身份")
     }
 }

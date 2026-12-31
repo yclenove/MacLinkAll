@@ -29,16 +29,23 @@ struct MenuPopoverView: View {
                 HStack(alignment: .top, spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
-                    Text(alert)
-                        .font(.caption)
-                        .lineLimit(3)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(alert)
+                            .font(.caption)
+                            .lineLimit(3)
+                        if controller.hiddenAlertCount > 0 {
+                            Text("另有 \(controller.hiddenAlertCount) 条未读告警")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer()
                     Button(action: { controller.dismissPersistentAlert() }) {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("关闭告警")
+                    .help("关闭当前告警")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
@@ -372,6 +379,43 @@ struct MenuPopoverView: View {
                             Button("保存并重连") { controller.applyDraftPairingCode() }
                                 .controlSize(.small)
                                 .buttonStyle(.borderedProminent)
+                        }
+
+                        if controller.identityPersistenceLocked {
+                            HStack(spacing: 6) {
+                                Text("设备身份钥匙串未解锁，网络已锁定")
+                                    .font(.caption2)
+                                    .foregroundStyle(.red)
+                                Spacer()
+                                Button("重试读取") { controller.retryLoadDeviceIdentity() }
+                                    .controlSize(.mini)
+                            }
+                            .padding(6)
+                            .background(Color.red.opacity(0.08))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+
+                        if controller.settings.link.legacyIdentityMigrationRequired {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(controller.settings.legacyMigrationReason == .legacyStrictAllowlist
+                                     ? "严格白名单含旧版设备 ID，请选择迁移方式："
+                                     : "检测到旧版设备吊销记录，为防止已撤销设备自动重连已暂锁网络：")
+                                    .font(.caption2)
+                                    .foregroundStyle(.orange)
+                                HStack(spacing: 6) {
+                                    Button("轮换新配对码（推荐）") {
+                                        controller.completeLegacyMigrationByRotatingCode()
+                                    }
+                                    .controlSize(.mini)
+                                    Button(controller.settings.legacyMigrationReason == .legacyStrictAllowlist ? "清空旧白名单" : "忽略旧吊销") {
+                                        controller.acknowledgeAndClearLegacyMigration()
+                                    }
+                                    .controlSize(.mini)
+                                }
+                            }
+                            .padding(6)
+                            .background(Color.orange.opacity(0.10))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
                         }
 
                         Divider()

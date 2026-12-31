@@ -1,4 +1,4 @@
-// MacLinkAll - Zero-Dependency Self-Test & Real Cross-Mac Streaming Benchmark Suite (v0.1.5)
+// MacLinkAll - Zero-Dependency Self-Test & Real Cross-Mac Streaming Benchmark Suite (v0.1.6 / Protocol v3)
 // Copyright (C) 2026 yclenove
 // Licensed under GNU GPL v3.0 (see LICENSE)
 
@@ -78,6 +78,7 @@ private final class SyncCollector: LinkManagerDelegate, @unchecked Sendable {
     var postUnpackAckManager: LinkManager?
     var unpackRoot: URL?
     var retainLeases: Bool = false
+    var onClipReceived: (@Sendable (ReceivedClipboardTransfer) -> Void)?
     var lastUnpackOK: Bool { lock.withLock { _lastUnpackOK } }
     private var _lastUnpackOK = false
 
@@ -95,6 +96,7 @@ private final class SyncCollector: LinkManagerDelegate, @unchecked Sendable {
         let items = lock.withLock { _clips }
         for entry in items {
             entry.transfer.memoryLease?.release()
+            entry.transfer.readyFileLease?.release()
         }
     }
 
@@ -117,8 +119,15 @@ private final class SyncCollector: LinkManagerDelegate, @unchecked Sendable {
     }
 
     func linkManager(_ manager: LinkManager, didReceiveClipboard transfer: ReceivedClipboardTransfer) {
+        if let hook = onClipReceived {
+            lock.withLock { _clips.append((transfer, Date())) }
+            hook(transfer)
+            clipSem.signal()
+            return
+        }
         if !retainLeases {
             transfer.memoryLease?.release()
+            transfer.readyFileLease?.release()
         }
         lock.withLock { _clips.append((transfer, Date())) }
         clipSem.signal()
@@ -128,6 +137,7 @@ private final class SyncCollector: LinkManagerDelegate, @unchecked Sendable {
         lock.withLock { _drops.append((drop, Date())) }
         if let mgr = postUnpackAckManager, let root = unpackRoot {
             let dest = root.appendingPathComponent("unpacked-\(drop.offer.transferID.uuidString)", isDirectory: true)
+            defer { drop.readyFileLease?.release() }
             do {
                 _ = try DirectoryArchive.unpackFromFile(
                     archiveURL: drop.archiveURL,
@@ -146,6 +156,8 @@ private final class SyncCollector: LinkManagerDelegate, @unchecked Sendable {
                     targetPeerID: drop.authenticatedPeerID
                 )
             }
+        } else if !retainLeases {
+            drop.readyFileLease?.release()
         }
         dropSem.signal()
     }
@@ -204,11 +216,23 @@ private func makeSyntheticTIFF(width: Int = 96, height: Int = 64, noisy: Bool = 
     return out as Data
 }
 
-private func makeCryptoIdentity(name: String) -> (PeerIdentity, Curve25519.Signing.PrivateKey) {
-    let key = PairingCrypto.generateDeviceSigningKey()
+private func makeCryptoIdentity(name: String, seed: String? = nil) -> (PeerIdentity, Curve25519.Signing.PrivateKey) {
+    let key: Curve25519.Signing.PrivateKey
+    if let seed {
+        let raw = Data(SHA256.hash(data: Data(seed.utf8)))
+        key = try! Curve25519.Signing.PrivateKey(rawRepresentation: raw)
+    } else {
+        key = PairingCrypto.generateDeviceSigningKey()
+    }
     let pub = key.publicKey.rawRepresentation
     let pid = PairingCrypto.peerID(fromIdentityPublicKey: pub)
     return (PeerIdentity(peerID: pid, deviceName: name, osVersion: "macOS", identityPublicKey: pub), key)
+}
+
+private func makeSortedCryptoPair(lowName: String, highName: String) -> ((PeerIdentity, Curve25519.Signing.PrivateKey), (PeerIdentity, Curve25519.Signing.PrivateKey)) {
+    let a = makeCryptoIdentity(name: lowName)
+    let b = makeCryptoIdentity(name: highName)
+    return a.0.peerID < b.0.peerID ? (a, b) : (b, a)
 }
 
 private func pumpMainRunLoop(until condition: @MainActor () -> Bool, timeout: TimeInterval) -> Bool {
@@ -220,23 +244,210 @@ private func pumpMainRunLoop(until condition: @MainActor () -> Bool, timeout: Ti
     return MainActor.assumeIsolated(condition)
 }
 
+/// N10: Safe benchmark CLI argument parser (rejects non-numeric, port 0, port 65535 on client, negative/zero/huge sizeMB).
+private func parseServerBenchArgs(_ portStr: String) -> UInt16? {
+    guard let p = UInt16(portStr), p >= 1 else { return nil }
+    return p
+}
+
+private func parseClientBenchArgs(portStr: String, sizeStr: String) -> (port: UInt16, sizeMB: Int)? {
+    guard let p = UInt16(portStr), p >= 1, p < UInt16.max else { return nil }
+    guard let s = Int(sizeStr), s > 0, s <= 16_384 else { return nil }
+    return (p, s)
+}
+
+private func waitListenerReady(_ listener: NWListener, timeout: TimeInterval = 3.0) throws {
+    let sem = DispatchSemaphore(value: 0)
+    let failedBox = LockedBox<String?>(nil)
+    listener.stateUpdateHandler = { state in
+        switch state {
+        case .ready:
+            sem.signal()
+        case .failed(let err):
+            failedBox.value = err.localizedDescription
+            sem.signal()
+        default:
+            break
+        }
+    }
+    guard sem.wait(timeout: .now() + timeout) == .success else {
+        throw TestFailure(message: "Test NWListener failed to become ready within \(timeout)s")
+    }
+    if let err = failedBox.value {
+        throw TestFailure(message: "Test NWListener failed: \(err)")
+    }
+}
+
+/// Helper raw Protocol-v3 TCP peer for deterministic F07/F08/F09/F16/N07 state-machine tests.
+private final class RawV3TestPeerSession: @unchecked Sendable {
+    let conn: NWConnection
+    let buffer = StreamFrameBuffer()
+    let clock = HybridLogicalClock()
+    var session: EncryptedSession?
+    let onEncryptedFrame: @Sendable (RawV3TestPeerSession, WireFrame) -> Void
+    let onClosed: (@Sendable () -> Void)?
+    private let queue: DispatchQueue
+    private let serverIdentity: PeerIdentity
+    private let serverKey: Curve25519.Signing.PrivateKey
+    private let pairingCode: String
+    private let holdUpgradeConfirm: Bool
+    private let sendPingInsteadOfUpgradeConfirm: Bool
+    private let lock = NSLock()
+    private var heldUpgradeConfirm: HandshakeConfirmPayload?
+    private var isClosed = false
+
+    init(
+        conn: NWConnection,
+        queue: DispatchQueue,
+        serverIdentity: PeerIdentity,
+        serverKey: Curve25519.Signing.PrivateKey,
+        pairingCode: String,
+        holdUpgradeConfirm: Bool = false,
+        sendPingInsteadOfUpgradeConfirm: Bool = false,
+        onEncryptedFrame: @escaping @Sendable (RawV3TestPeerSession, WireFrame) -> Void,
+        onClosed: (@Sendable () -> Void)? = nil
+    ) {
+        self.conn = conn
+        self.queue = queue
+        self.serverIdentity = serverIdentity
+        self.serverKey = serverKey
+        self.pairingCode = pairingCode
+        self.holdUpgradeConfirm = holdUpgradeConfirm
+        self.sendPingInsteadOfUpgradeConfirm = sendPingInsteadOfUpgradeConfirm
+        self.onEncryptedFrame = onEncryptedFrame
+        self.onClosed = onClosed
+    }
+
+    var isClosedFlag: Bool {
+        lock.withLock { isClosed }
+    }
+
+    var capturedUpgradeConfirm: HandshakeConfirmPayload? {
+        lock.withLock { heldUpgradeConfirm }
+    }
+
+    func start() {
+        conn.start(queue: queue)
+        receiveLoop()
+    }
+
+    func sendEncrypted(type: FrameType, payload: Data) {
+        guard let sess = lock.withLock({ session }) else {
+            print("[RawV3TestPeerSession] sendEncrypted skipped: session is nil")
+            return
+        }
+        let frame = WireFrame(type: type, hlc: clock.tick(), payload: payload)
+        guard let body = try? sess.encrypt(frame),
+              let wire = try? FrameCodec.encodeWirePacket(body: body) else {
+            print("[RawV3TestPeerSession] sendEncrypted skipped: encrypt failed")
+            return
+        }
+        conn.send(content: wire, completion: .contentProcessed { err in
+            if let err { print("[RawV3TestPeerSession] sendEncrypted error: \(err)") }
+        })
+    }
+
+    func sendUpgradeConfirm(upgradeID: UUID, isUpgradeProbe: Bool = true) {
+        let ack = HandshakeConfirmPayload(peerID: serverIdentity.peerID, isUpgradeProbe: isUpgradeProbe, upgradeID: upgradeID)
+        if let bytes = try? JSONEncoder().encode(ack) {
+            sendEncrypted(type: .handshakeConfirm, payload: bytes)
+        }
+    }
+
+    func close() {
+        lock.withLock { isClosed = true }
+        conn.cancel()
+    }
+
+    private func receiveLoop() {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] data, _, isComplete, err in
+            guard let self else { return }
+            if let data, !data.isEmpty {
+                do {
+                    let bodies = try self.buffer.append(data)
+                    for body in bodies {
+                        try self.handleBody(body)
+                    }
+                } catch {
+                    self.close()
+                    self.onClosed?()
+                    return
+                }
+            }
+            if isComplete || err != nil {
+                self.close()
+                self.onClosed?()
+                return
+            }
+            if !self.lock.withLock({ self.isClosed }) {
+                self.receiveLoop()
+            }
+        }
+    }
+
+    private func handleBody(_ body: Data) throws {
+        if let sess = lock.withLock({ session }) {
+            let frame = try sess.decrypt(body)
+            if frame.type == .handshakeConfirm,
+               let confirm = try? JSONDecoder().decode(HandshakeConfirmPayload.self, from: frame.payload),
+               confirm.isUpgradeProbe == true {
+                lock.withLock { heldUpgradeConfirm = confirm }
+                if sendPingInsteadOfUpgradeConfirm {
+                    let ping = PingPayload(seq: 1, sentAtNanos: 1)
+                    if let pData = try? JSONEncoder().encode(ping) {
+                        sendEncrypted(type: .ping, payload: pData)
+                    }
+                    onEncryptedFrame(self, frame)
+                    return
+                }
+                if !holdUpgradeConfirm, let txID = confirm.upgradeID {
+                    sendUpgradeConfirm(upgradeID: txID)
+                }
+                onEncryptedFrame(self, frame)
+                return
+            }
+            onEncryptedFrame(self, frame)
+            return
+        }
+
+        let frame = try FrameCodec.decodeEnvelope(body)
+        guard frame.type == .handshakeInit else { throw MacLinkError.invalidPayload("expected init") }
+        let initMsg = try JSONDecoder().decode(HandshakeInitMessage.self, from: frame.payload)
+        let (acceptMsg, sess) = try PairingCrypto.acceptClientInit(
+            initMsg,
+            serverIdentity: serverIdentity,
+            pairingCode: pairingCode,
+            serverSigningKey: serverKey
+        )
+        let payload = try JSONEncoder().encode(acceptMsg)
+        let wire = try FrameCodec.encodeWirePacket(body: FrameCodec.encodeEnvelope(WireFrame(type: .handshakeAccept, hlc: clock.tick(), payload: payload)))
+        lock.withLock { session = sess }
+        conn.send(content: wire, completion: .contentProcessed { _ in })
+    }
+}
+
 @main
 struct MacLinkSelftestMain {
     static func main() {
         let args = CommandLine.arguments
         let code: Int32
         if args.count >= 4 && args[1] == "--stream-bench-server" {
-            let port = UInt16(args[2]) ?? 53989
+            guard let port = parseServerBenchArgs(args[2]) else {
+                print("STREAM_SERVER_ERR invalid_port")
+                Foundation.exit(2)
+            }
             let pairing = args[3]
             let iface = args.count >= 5 ? args[4] : nil
             code = runStreamBenchServer(port: port, code: pairing, pinnedInterface: iface)
         } else if args.count >= 6 && args[1] == "--stream-bench-client" {
             let host = args[2]
-            let port = UInt16(args[3]) ?? 53989
+            guard let parsed = parseClientBenchArgs(portStr: args[3], sizeStr: args[5]) else {
+                print("STREAM_CLIENT_ERR invalid_args (port must be 1..65534, sizeMB must be 1..16384)")
+                Foundation.exit(2)
+            }
             let pairing = args[4]
-            let sizeMB = Int(args[5]) ?? 512
             let iface = args.count >= 7 ? args[6] : nil
-            code = runStreamBenchClient(host: host, port: port, code: pairing, sizeMB: sizeMB, pinnedInterface: iface)
+            code = runStreamBenchClient(host: host, port: parsed.port, code: pairing, sizeMB: parsed.sizeMB, pinnedInterface: iface)
         } else {
             code = runLocalUnitSuite()
         }
@@ -250,9 +461,11 @@ struct MacLinkSelftestMain {
         let unpackRoot = fm.temporaryDirectory.appendingPathComponent("mla-bench-srv-\(UUID().uuidString)", isDirectory: true)
         defer { try? fm.removeItem(at: unpackRoot) }
 
+        let (srvID, srvKey) = makeCryptoIdentity(name: Host.current().localizedName ?? "Server", seed: "maclinkall-bench-server-v3")
         let server = LinkManager(
-            localIdentity: PeerIdentity(peerID: "zz-stream-srv", deviceName: Host.current().localizedName ?? "Server", osVersion: ProcessInfo.processInfo.operatingSystemVersionString),
-            config: LinkConfig(listenPort: port, pairingCode: code, pinnedInterfaceName: pinnedInterface)
+            localIdentity: srvID,
+            config: LinkConfig(listenPort: port, pairingCode: code, pinnedInterfaceName: pinnedInterface),
+            deviceSigningKey: srvKey
         )
         defer { server.stop() }
         let col = SyncCollector()
@@ -261,7 +474,7 @@ struct MacLinkSelftestMain {
         server.delegate = col
         server.start()
         let baselineRSS = currentRSSMB()
-        print(String(format: "STREAM_SERVER_READY port=%d iface=%@ baseline_rss_mb=%.1f", port, pinnedInterface ?? "auto", baselineRSS))
+        print(String(format: "STREAM_SERVER_READY port=%d peer=%@ iface=%@ baseline_rss_mb=%.1f", port, srvID.peerID, pinnedInterface ?? "auto", baselineRSS))
         fflush(stdout)
 
         guard col.connectedSem.wait(timeout: .now() + 25.0) == .success else {
@@ -289,6 +502,7 @@ struct MacLinkSelftestMain {
             let unpackOK = col.lastUnpackOK
             let clipBeforeDropDone = (col.clips.last?.receivedAt ?? .distantFuture) < entry.receivedAt
             try? fm.removeItem(at: drop.archiveURL)
+            drop.readyFileLease?.release()
             let mbps = (Double(drop.offer.totalBytes) / (1024.0 * 1024.0)) / max(totalUnpackAckSec, 0.001)
             print(String(
                 format: "STREAM_SERVER_DROP_POST_UNPACK_ACK bytes=%llu unpack_sha256_ok=%@ clip_interleaved_before_drop=%@ clip_at_s=%.3f total_unpack_ack_s=%.2f speed_mb_s=%.1f rss_mb=%.1f iface=%@ tier=%@",
@@ -312,7 +526,6 @@ struct MacLinkSelftestMain {
         return exitCode
     }
 
-    /// F20 fix: ZERO `try!` calls so disk-full / I/O errors cleanly unwind `defer` and remove temporary directories!
     private static func runStreamBenchClient(host: String, port: UInt16, code: String, sizeMB: Int, pinnedInterface: String?) -> Int32 {
         let fm = FileManager.default
         let tmpDir = fm.temporaryDirectory.appendingPathComponent("mla-stream-src-\(UUID().uuidString)", isDirectory: true)
@@ -341,9 +554,12 @@ struct MacLinkSelftestMain {
             let artifact = try DirectoryArchive.packToFile(urls: [tmpDir.appendingPathComponent("大文件压测包")], destinationArchiveURL: archiveURL)
             let packSec = Date().timeIntervalSince(tPack)
 
+            let (srvID, _) = makeCryptoIdentity(name: "Server", seed: "maclinkall-bench-server-v3")
+            let (cliID, cliKey) = makeCryptoIdentity(name: Host.current().localizedName ?? "Client", seed: "maclinkall-bench-client-v3")
             let client = LinkManager(
-                localIdentity: PeerIdentity(peerID: "aa-stream-cli", deviceName: Host.current().localizedName ?? "Client", osVersion: ProcessInfo.processInfo.operatingSystemVersionString),
-                config: LinkConfig(listenPort: port + 1, pairingCode: code, pinnedInterfaceName: pinnedInterface, manualPeerHost: host, manualPeerPort: port)
+                localIdentity: cliID,
+                config: LinkConfig(listenPort: port + 1, pairingCode: code, pinnedInterfaceName: pinnedInterface, manualPeerHost: host, manualPeerPort: port),
+                deviceSigningKey: cliKey
             )
             let col = SyncCollector()
             client.delegate = col
@@ -362,7 +578,7 @@ struct MacLinkSelftestMain {
             let chunks = UInt32((artifact.archiveByteCount + chunkSize - 1) / chunkSize)
             let offer = FileDropOfferPayload(
                 transferID: UUID(),
-                originPeerID: "aa-stream-cli",
+                originPeerID: cliID.peerID,
                 sha256: artifact.sha256,
                 totalBytes: artifact.archiveByteCount,
                 chunkCount: chunks,
@@ -374,7 +590,7 @@ struct MacLinkSelftestMain {
             client.sendFileDrop(
                 offer: offer,
                 source: .file(url: archiveURL, byteCount: artifact.archiveByteCount, cleanupAfterSend: true),
-                expectedPeerID: "zz-stream-srv",
+                expectedPeerID: srvID.peerID,
                 onQueued: { _ in qSem.signal() }
             )
             _ = qSem.wait(timeout: .now() + 5.0)
@@ -383,7 +599,7 @@ struct MacLinkSelftestMain {
             let txtData = Data("大文件传输中插队短文本".utf8)
             let txtOffer = ClipOfferPayload(
                 transferID: UUID(),
-                originPeerID: "aa-stream-cli",
+                originPeerID: cliID.peerID,
                 kind: .text,
                 sha256: PairingCrypto.sha256Hex(txtData),
                 totalBytes: UInt64(txtData.count),
@@ -392,7 +608,7 @@ struct MacLinkSelftestMain {
                 mimeHint: "text/plain",
                 summary: "大文件传输中插队短文本"
             )
-            client.sendClipboard(offer: txtOffer, source: .inline(txtData), expectedPeerID: "zz-stream-srv")
+            client.sendClipboard(offer: txtOffer, source: .inline(txtData), expectedPeerID: srvID.peerID)
 
             guard col.ackSem.wait(timeout: .now() + 90.0) == .success else {
                 print("STREAM_CLIENT_ERR ack_timeout")
@@ -420,6 +636,25 @@ struct MacLinkSelftestMain {
             print("STREAM_CLIENT_ERR \(error)")
             return 1
         }
+    }
+
+    private static func makeRawArchive(entries: [(type: UInt8, mode: UInt16, path: String, payload: Data)]) -> Data {
+        var out = Data(MacLinkConstants.archiveMagic)
+        var cnt = UInt32(entries.count).bigEndian
+        withUnsafeBytes(of: &cnt) { out.append(contentsOf: $0) }
+        for e in entries {
+            out.append(e.type)
+            var m = e.mode.bigEndian
+            withUnsafeBytes(of: &m) { out.append(contentsOf: $0) }
+            let pb = Data(e.path.utf8)
+            var pl = UInt32(pb.count).bigEndian
+            withUnsafeBytes(of: &pl) { out.append(contentsOf: $0) }
+            out.append(pb)
+            var dl = UInt64(e.payload.count).bigEndian
+            withUnsafeBytes(of: &dl) { out.append(contentsOf: $0) }
+            out.append(e.payload)
+        }
+        return out
     }
 
     private static func runLocalUnitSuite() -> Int32 {
@@ -457,8 +692,9 @@ struct MacLinkSelftestMain {
             try check(threw, "Bad magic must throw")
         }
 
-        // 2. Crypto handshake, empty-code reject, Ed25519 identity signature & spoof defense (F10), replay & tamper defense
-        run("2. PairingCrypto handshake, empty-code reject (S0-A), Ed25519 identity proof (F10), tamper & replay defense") {
+        // 2. Crypto handshake v3, empty-code reject, mandatory Ed25519 identity proof, replay & tamper defense
+        run("2. PairingCrypto v3 handshake, empty-code reject, mandatory Ed25519 identity, tamper & replay defense") {
+            try check(MacLinkConstants.protocolVersion == 3, "Protocol version must be 3")
             let (idA, keyA) = makeCryptoIdentity(name: "MacBook Pro")
             let (idB, keyB) = makeCryptoIdentity(name: "Mac mini")
 
@@ -469,16 +705,21 @@ struct MacLinkSelftestMain {
             let code = "M4CL-9K2P"
             let (initMsg, privA) = try PairingCrypto.makeClientInit(identity: idA, pairingCode: code, signingKey: keyA)
 
-            // F10: unsigned / spoofed peerID must be rejected when requireCryptographicIdentity == true!
-            let spoofID = PeerIdentity(peerID: "forged-peer", deviceName: "Evil", osVersion: "15.8")
-            let (spoofInit, _) = try PairingCrypto.makeClientInit(identity: spoofID, pairingCode: code)
+            // Unsigned/spoofed peerID MUST be rejected unconditionally in v3!
+            let spoofInit = HandshakeInitMessage(
+                identity: PeerIdentity(peerID: "forged-peer", deviceName: "Evil", osVersion: "15.8"),
+                ephemeralPublicKey: initMsg.ephemeralPublicKey,
+                clientNonce: initMsg.clientNonce,
+                authTag: initMsg.authTag,
+                identitySignature: nil
+            )
             var spoofRejected = false
             do {
-                _ = try PairingCrypto.acceptClientInit(spoofInit, serverIdentity: idB, pairingCode: code, serverSigningKey: keyB, requireCryptographicIdentity: true)
+                _ = try PairingCrypto.acceptClientInit(spoofInit, serverIdentity: idB, pairingCode: code, serverSigningKey: keyB)
             } catch MacLinkError.authenticationFailed {
                 spoofRejected = true
             }
-            try check(spoofRejected, "Unsigned spoofed peerID must be rejected (F10)")
+            try check(spoofRejected, "Unsigned spoofed peerID must be rejected in v3")
 
             // Tampered signature must also fail!
             var badSig = initMsg.identitySignature!
@@ -486,14 +727,14 @@ struct MacLinkSelftestMain {
             let badInit = HandshakeInitMessage(identity: initMsg.identity, ephemeralPublicKey: initMsg.ephemeralPublicKey, clientNonce: initMsg.clientNonce, authTag: initMsg.authTag, identitySignature: badSig)
             var badSigRejected = false
             do {
-                _ = try PairingCrypto.acceptClientInit(badInit, serverIdentity: idB, pairingCode: code, serverSigningKey: keyB, requireCryptographicIdentity: true)
+                _ = try PairingCrypto.acceptClientInit(badInit, serverIdentity: idB, pairingCode: code, serverSigningKey: keyB)
             } catch MacLinkError.authenticationFailed {
                 badSigRejected = true
             }
-            try check(badSigRejected, "Tampered Ed25519 signature must fail (F10)")
+            try check(badSigRejected, "Tampered Ed25519 signature must fail")
 
-            let (acceptMsg, serverSession) = try PairingCrypto.acceptClientInit(initMsg, serverIdentity: idB, pairingCode: code, serverSigningKey: keyB, requireCryptographicIdentity: true)
-            let clientSession = try PairingCrypto.finalizeClient(acceptMsg: acceptMsg, clientPrivateKey: privA, clientNonce: initMsg.clientNonce, pairingCode: code, requireCryptographicIdentity: true)
+            let (acceptMsg, serverSession) = try PairingCrypto.acceptClientInit(initMsg, serverIdentity: idB, pairingCode: code, serverSigningKey: keyB)
+            let clientSession = try PairingCrypto.finalizeClient(acceptMsg: acceptMsg, clientPrivateKey: privA, clientNonce: initMsg.clientNonce, pairingCode: code)
 
             let clock = HybridLogicalClock()
             let frameOut = WireFrame(type: .clipOffer, hlc: clock.tick(), payload: Data("secret-payload".utf8))
@@ -533,8 +774,8 @@ struct MacLinkSelftestMain {
             try check(!g.shouldAcceptRemoteOffer(transferID: UUID(), originPeerID: "remote-mac", hlc: hlc1, sha256: "y"), "Stale HLC must reject")
         }
 
-        // 4. Streaming MLAR1 + F05 byte-exact ancestor & fstat dir identity + APFS σ/ς + UInt64 carry overflow
-        run("4. Streaming DirectoryArchive (byte-exact NFC/NFD ancestor guard F05, openat/fstat, APFS σ/ς & UInt64 overflow)") {
+        // 4. Streaming MLAR1 + RESTORED case collision + APFS σ/ς + F05 NFC/NFD + duplicate explicit dir + UInt64 overflow
+        run("4. Streaming DirectoryArchive (case collision, APFS σ/ς, NFC/NFD F05, duplicate dir & UInt64 overflow)") {
             let fm = FileManager.default
             let tmp = fm.temporaryDirectory.appendingPathComponent("maclink-t4-\(UUID().uuidString)", isDirectory: true)
             defer {
@@ -564,35 +805,57 @@ struct MacLinkSelftestMain {
             try check(res1[0].path != res2[0].path, "Second unpack must not overwrite first")
             try check(try Data(contentsOf: res1[0].appendingPathComponent("只读目录/文档.txt")) == payload, "Read-only dir child mismatch")
 
-            // F05: Canonical-equivalent NFC vs NFD ancestor directory bytes ("caf\u{00E9}/a.txt" vs "cafe\u{0301}/b.txt") MUST be rejected!
-            var nfcNfd = Data(MacLinkConstants.archiveMagic)
-            var cnt2 = UInt32(2).bigEndian
-            withUnsafeBytes(of: &cnt2) { nfcNfd.append(contentsOf: $0) }
-            let nfcPathBytes = Data("caf\u{00E9}/a.txt".utf8) // precomposed é (C3 A9)
-            let nfdPathBytes = Data("cafe\u{0301}/b.txt".utf8) // decomposed e + combining acute (65 CC 81)
-            for pBytes in [nfcPathBytes, nfdPathBytes] {
-                nfcNfd.append(0)
-                var mode = UInt16(0o644).bigEndian
-                withUnsafeBytes(of: &mode) { nfcNfd.append(contentsOf: $0) }
-                var pl = UInt32(pBytes.count).bigEndian
-                withUnsafeBytes(of: &pl) { nfcNfd.append(contentsOf: $0) }
-                nfcNfd.append(pBytes)
-                var dl = UInt64(1).bigEndian
-                withUnsafeBytes(of: &dl) { nfcNfd.append(contentsOf: $0) }
-                nfcNfd.append(0x41)
-            }
+            // RESTORED (N05): Filename case collision rejection ("Readme.txt" vs "readme.txt")
+            let caseFile = tmp.appendingPathComponent("case_collision.mlar")
+            try makeRawArchive(entries: [
+                (0, 0o644, "Readme.txt", Data("A".utf8)),
+                (0, 0o644, "readme.txt", Data("B".utf8)),
+            ]).write(to: caseFile)
+            var caseBlocked = false
+            do {
+                _ = try DirectoryArchive.unpackFromFile(archiveURL: caseFile, to: tmp.appendingPathComponent("case_out"))
+            } catch MacLinkError.unsafeArchivePath { caseBlocked = true }
+            try check(caseBlocked, "Case-colliding filenames must be rejected (N05 restored)")
+
+            // RESTORED (N05): APFS Greek σ/ς equivalent directory collision rejection
+            let sigmaFile = tmp.appendingPathComponent("sigma_collision.mlar")
+            try makeRawArchive(entries: [
+                (0, 0o644, "λόγος/a.txt", Data("A".utf8)), // U+03C2 final sigma
+                (0, 0o644, "λόγοσ/b.txt", Data("B".utf8)), // U+03C3 medial sigma
+            ]).write(to: sigmaFile)
+            var sigmaBlocked = false
+            do {
+                _ = try DirectoryArchive.unpackFromFile(archiveURL: sigmaFile, to: tmp.appendingPathComponent("sigma_out"))
+            } catch MacLinkError.unsafeArchivePath { sigmaBlocked = true }
+            try check(sigmaBlocked, "APFS σ/ς equivalent directory collision must be rejected (N05 restored)")
+
+            // F05: Canonical-equivalent NFC vs NFD ancestor directory bytes
             let nfcFile = tmp.appendingPathComponent("nfc_nfd.mlar")
-            try nfcNfd.write(to: nfcFile)
+            try makeRawArchive(entries: [
+                (0, 0o644, "caf\u{00E9}/a.txt", Data("A".utf8)),
+                (0, 0o644, "cafe\u{0301}/b.txt", Data("B".utf8)),
+            ]).write(to: nfcFile)
             var nfcBlocked = false
             do {
                 _ = try DirectoryArchive.unpackFromFile(archiveURL: nfcFile, to: tmp.appendingPathComponent("nfc_out"))
-            } catch MacLinkError.unsafeArchivePath {
-                nfcBlocked = true
-            }
+            } catch MacLinkError.unsafeArchivePath { nfcBlocked = true }
             try check(nfcBlocked, "NFC vs NFD canonical-equivalent ancestor directory reuse must be rejected (F05)")
+
+            // F05: Duplicate explicit directory entry rejection
+            let dupDirFile = tmp.appendingPathComponent("dup_dir.mlar")
+            try makeRawArchive(entries: [
+                (1, 0o755, "sub", Data()),
+                (1, 0o755, "sub", Data()),
+            ]).write(to: dupDirFile)
+            var dupDirBlocked = false
+            do {
+                _ = try DirectoryArchive.unpackFromFile(archiveURL: dupDirFile, to: tmp.appendingPathComponent("dup_out"))
+            } catch MacLinkError.unsafeArchivePath { dupDirBlocked = true }
+            try check(dupDirBlocked, "Duplicate explicit directory entry must be rejected (F05)")
 
             // UInt64 carry overflow guard
             var overflow = Data(MacLinkConstants.archiveMagic)
+            var cnt2 = UInt32(2).bigEndian
             withUnsafeBytes(of: &cnt2) { overflow.append(contentsOf: $0) }
             overflow.append(0)
             var m = UInt16(0o644).bigEndian
@@ -617,9 +880,7 @@ struct MacLinkSelftestMain {
             var overflowBlocked = false
             do {
                 _ = try DirectoryArchive.unpackFromFile(archiveURL: ovFile, to: tmp.appendingPathComponent("ov_out"))
-            } catch MacLinkError.archiveTooLarge {
-                overflowBlocked = true
-            }
+            } catch MacLinkError.archiveTooLarge { overflowBlocked = true }
             try check(overflowBlocked, "UInt64 addition carry overflow must throw archiveTooLarge")
         }
 
@@ -634,12 +895,14 @@ struct MacLinkSelftestMain {
         }
 
         // 6. ImageTranscoder
-        run("6. ImageTranscoder metadata, TIFF<->PNG & 96px thumbnail") {
+        run("6. ImageTranscoder metadata, TIFF<->PNG, detectFormat & 96px thumbnail") {
             let tiff = try makeSyntheticTIFF(width: 240, height: 160)
             let meta = ImageTranscoder.inspectMetadata(tiff)
             try check(meta?.width == 240 && meta?.height == 160, "Metadata dimensions mismatch")
+            try check(ImageTranscoder.detectFormat(tiff)?.mime == "image/tiff", "TIFF detectFormat mismatch")
             guard let png = ImageTranscoder.transcodeToPNG(tiff) else { throw TestFailure(message: "TIFF->PNG failed") }
             try check(ImageTranscoder.isPNG(png), "Must be PNG")
+            try check(ImageTranscoder.detectFormat(png)?.mime == "image/png", "PNG detectFormat mismatch")
             guard let thumb = ImageTranscoder.makeThumbnailPNG(png, maxPixelSize: 96),
                   let tMeta = ImageTranscoder.inspectMetadata(thumb) else {
                 throw TestFailure(message: "Thumbnail failed")
@@ -661,28 +924,30 @@ struct MacLinkSelftestMain {
             print("       Live interfaces: \(liveIfaces.map { "\($0.name)(\($0.tier.chineseLabel)\($0.isIPv6 ? "/v6" : ""))" }.joined(separator: ", "))")
         }
 
-        // 8. Live loopback E2E with Ed25519 identity + post-unpack ACK + target peerID guards
-        run("8. LinkManager loopback E2E (Ed25519 identity, peerID guard, post-unpack FileDropAck & richText)") {
+        // 8. Live loopback E2E + RESTORED network E2E richText integrity!
+        run("8. LinkManager loopback E2E (Protocol v3 Ed25519, peerID guard, post-unpack FileDropAck & E2E richText)") {
             let fm = FileManager.default
             let tmp = fm.temporaryDirectory.appendingPathComponent("mla-e2e-\(UUID().uuidString)", isDirectory: true)
             defer { try? fm.removeItem(at: tmp) }
             try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
 
-            let testPort: UInt16 = 53942
-            let code = "TEST-V015"
+            let testPort: UInt16 = 43942
+            let code = "TEST-V016"
             let (srvID, srvKey) = makeCryptoIdentity(name: "Test-Server")
             let (cliID, cliKey) = makeCryptoIdentity(name: "Test-Client")
             let server = LinkManager(
                 localIdentity: srvID,
-                config: LinkConfig(listenPort: testPort, pairingCode: code, requireCryptographicPeerIdentity: true),
+                config: LinkConfig(listenPort: testPort, pairingCode: code),
                 deviceSigningKey: srvKey,
-                cacheBaseDirectory: tmp.appendingPathComponent("srv-cache")
+                cacheBaseDirectory: tmp.appendingPathComponent("srv-cache"),
+                enableBonjour: false
             )
             let client = LinkManager(
                 localIdentity: cliID,
-                config: LinkConfig(listenPort: testPort + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: testPort, requireCryptographicPeerIdentity: true),
+                config: LinkConfig(listenPort: testPort + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: testPort),
                 deviceSigningKey: cliKey,
-                cacheBaseDirectory: tmp.appendingPathComponent("cli-cache")
+                cacheBaseDirectory: tmp.appendingPathComponent("cli-cache"),
+                enableBonjour: false
             )
             let sCol = SyncCollector()
             sCol.postUnpackAckManager = server
@@ -699,6 +964,39 @@ struct MacLinkSelftestMain {
             try check(cCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Client handshake timed out")
             try check(sCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Server handshakeConfirm timed out")
             try check(client.activeConnectionSummary?.peerID == srvID.peerID, "Non-blocking activeConnectionSummary mismatch")
+
+            // RESTORED (N05): End-to-end RichText MLRT1 integrity over encrypted Protocol v3 transport!
+            let richOrig = RichTextRepresentation(
+                plainText: "飞书端到端富文本测试",
+                htmlData: Data("<strong>飞书端到端富文本测试</strong>".utf8),
+                rtfData: Data("{\\rtf1\\ansi MacLinkV3}".utf8)
+            )
+            let richBytes = RichTextCodec.encode(richOrig)
+            let richOffer = ClipOfferPayload(
+                transferID: UUID(),
+                originPeerID: cliID.peerID,
+                kind: .richText,
+                sha256: PairingCrypto.sha256Hex(richBytes),
+                totalBytes: UInt64(richBytes.count),
+                chunkCount: 1,
+                isConcealed: false,
+                mimeHint: "application/x-maclink-richtext",
+                summary: "富文本测试"
+            )
+            let sendResultBox = LockedBox<[ClipboardSendResult]>([])
+            let sentWireSem = DispatchSemaphore(value: 0)
+            client.sendClipboard(offer: richOffer, source: .inline(richBytes), expectedPeerID: srvID.peerID) { res in
+                sendResultBox.mutate { $0.append(res) }
+                if res == .sentToWire { sentWireSem.signal() }
+            }
+            try check(sentWireSem.wait(timeout: .now() + 3.0) == .success, "sendClipboard must report .sentToWire after clipCommit (F21)")
+            try check(sCol.clipSem.wait(timeout: .now() + 3.0) == .success, "Server did not receive E2E richText")
+            if case .inline(let rxRich) = sCol.clips.last?.transfer.payload {
+                let decodedRich = try RichTextCodec.decode(rxRich)
+                try check(decodedRich == richOrig, "E2E richText payload corrupted (N05 restored)")
+            } else {
+                throw TestFailure(message: "Expected inline richText payload")
+            }
 
             let srcFile = tmp.appendingPathComponent("样本.bin")
             try Data((0..<(3 * 1024 * 1024)).map { UInt8($0 & 0xFF) }).write(to: srcFile)
@@ -741,225 +1039,152 @@ struct MacLinkSelftestMain {
             if let dropURL = sCol.drops.last?.drop.archiveURL { try? fm.removeItem(at: dropURL) }
         }
 
-        // 9. S0-A regression
-        run("9. S0-A Empty pairing code stays locked across sleep, wake & manual reconnect") {
-            let testPort: UInt16 = 53946
-            let server = LinkManager(
-                localIdentity: PeerIdentity(peerID: "zz-empty-srv", deviceName: "EmptySrv", osVersion: "macOS"),
-                config: LinkConfig(listenPort: testPort, pairingCode: "")
-            )
-            let client = LinkManager(
-                localIdentity: PeerIdentity(peerID: "aa-empty-cli", deviceName: "EmptyCli", osVersion: "macOS"),
-                config: LinkConfig(listenPort: testPort + 1, pairingCode: "", manualPeerHost: "127.0.0.1", manualPeerPort: testPort)
-            )
-            let sCol = SyncCollector()
-            let cCol = SyncCollector()
-            server.delegate = sCol
-            client.delegate = cCol
+        // 9. S0-A + F10: Empty pairing code & missing Ed25519 identity lock across sleep/wake/reconnect
+        run("9. S0-A & F10 Empty pairing code or missing Ed25519 key stays locked across sleep, wake & reconnect") {
+            let testPort: UInt16 = 43946
+            let (srvID, srvKey) = makeCryptoIdentity(name: "EmptySrv")
+            let (cliID, cliKey) = makeCryptoIdentity(name: "EmptyCli")
+            let server = LinkManager(localIdentity: srvID, config: LinkConfig(listenPort: testPort, pairingCode: ""), deviceSigningKey: srvKey, enableBonjour: false)
+            let client = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: testPort + 1, pairingCode: "", manualPeerHost: "127.0.0.1", manualPeerPort: testPort), deviceSigningKey: cliKey, enableBonjour: false)
+            let noKeyClient = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: testPort + 2, pairingCode: "RECOVER-99", manualPeerHost: "127.0.0.1", manualPeerPort: testPort), deviceSigningKey: nil, identityLockReason: "keychain_locked", enableBonjour: false)
+            let sCol = SyncCollector(); let cCol = SyncCollector(); let nkCol = SyncCollector()
+            server.delegate = sCol; client.delegate = cCol; noKeyClient.delegate = nkCol
 
-            server.start()
-            client.start()
-            defer { client.stop(); server.stop() }
+            server.start(); client.start(); noKeyClient.start()
+            defer { client.stop(); noKeyClient.stop(); server.stop() }
             Thread.sleep(forTimeInterval: 0.25)
 
-            server.handleSystemWillSleep()
-            client.handleSystemWillSleep()
+            server.handleSystemWillSleep(); client.handleSystemWillSleep()
             Thread.sleep(forTimeInterval: 0.1)
-            server.handleSystemDidWake()
-            client.handleSystemDidWake()
+            server.handleSystemDidWake(); client.handleSystemDidWake()
             Thread.sleep(forTimeInterval: 0.15)
-            client.reconnectNow()
-            server.reconnectNow()
+            client.reconnectNow(); server.reconnectNow(); noKeyClient.reconnectNow()
 
-            try check(cCol.connectedSem.wait(timeout: .now() + 1.0) == .timedOut, "Empty pairing code must never connect")
-            try check(!sCol.isConnected && !cCol.isConnected, "Neither peer may connect")
+            try check(cCol.connectedSem.wait(timeout: .now() + 0.8) == .timedOut, "Empty pairing code must never connect")
+            try check(!sCol.isConnected && !cCol.isConnected && !nkCol.isConnected, "Locked peers must never connect")
 
             server.updateConfig(LinkConfig(listenPort: testPort, pairingCode: "RECOVER-99"))
             Thread.sleep(forTimeInterval: 0.2)
             client.updateConfig(LinkConfig(listenPort: testPort + 1, pairingCode: "RECOVER-99", manualPeerHost: "127.0.0.1", manualPeerPort: testPort))
             try check(cCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Peers must recover once valid pairing code is restored")
+            try check(nkCol.connectedSem.wait(timeout: .now() + 0.6) == .timedOut, "Client without persisted Ed25519 key must remain locked (F10)")
         }
 
-        // 10. S0-03 + F04: INDEPENDENT sender-side dual-lane concealed cancel (receiver keeps concealed ENABLED!) + remote cancel stops sender!
-        run("10. S0-03 & F04 Independent sender dual-lane concealed cancel (receiver enabled) & remote cancel stops outbound") {
-            let testPort: UInt16 = 53950
+        // 10. S0-03 + F04 + N05: DIRECT sender-side slot/queue cancellation assertions!
+        run("10. S0-03, F04 & N05 Independent sender dual-lane concealed cancel & remote cancel slot assertions") {
+            let testPort: UInt16 = 43950
             let code = "CONCEAL-10"
-            let server = LinkManager(
-                localIdentity: PeerIdentity(peerID: "zz-c-srv", deviceName: "CSrv", osVersion: "macOS"),
-                config: LinkConfig(listenPort: testPort, pairingCode: code),
-                concealedSyncEnabled: true
-            )
-            let client = LinkManager(
-                localIdentity: PeerIdentity(peerID: "aa-c-cli", deviceName: "CCli", osVersion: "macOS"),
-                config: LinkConfig(listenPort: testPort + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: testPort),
-                concealedSyncEnabled: true
-            )
-            let sCol = SyncCollector()
-            let cCol = SyncCollector()
-            server.delegate = sCol
-            client.delegate = cCol
+            let (srvID, srvKey) = makeCryptoIdentity(name: "CSrv")
+            let (cliID, cliKey) = makeCryptoIdentity(name: "CCli")
+            let server = LinkManager(localIdentity: srvID, config: LinkConfig(listenPort: testPort, pairingCode: code), deviceSigningKey: srvKey, concealedSyncEnabled: true, enableBonjour: false)
+            let client = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: testPort + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: testPort), deviceSigningKey: cliKey, concealedSyncEnabled: true, enableBonjour: false)
+            let sCol = SyncCollector(); let cCol = SyncCollector()
+            server.delegate = sCol; client.delegate = cCol
 
-            server.start()
-            Thread.sleep(forTimeInterval: 0.2)
-            client.start()
+            server.start(); Thread.sleep(forTimeInterval: 0.2); client.start()
             defer { client.stop(); server.stop() }
             try check(cCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Handshake failed")
             try check(sCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Server confirm failed")
 
-            // 10a: Receiver STILL accepts concealed -> proves SENDER itself cancels both active slots with zero re-entrant delivery!
+            // 10a: Receiver keeps concealed enabled; verify SENDER ITSELF clears active/queued slots immediately!
             let largeSecret = Data(repeating: 0x4C, count: 16 * 1024 * 1024)
             let smallSecret = Data(repeating: 0x53, count: 128 * 1024)
-            let lOffer = ClipOfferPayload(
-                transferID: UUID(),
-                originPeerID: "aa-c-cli",
-                kind: .image,
-                sha256: PairingCrypto.sha256Hex(largeSecret),
-                totalBytes: UInt64(largeSecret.count),
-                chunkCount: UInt32((largeSecret.count + MacLinkConstants.defaultChunkSize - 1) / MacLinkConstants.defaultChunkSize),
-                isConcealed: true,
-                mimeHint: "image/png",
-                summary: "secret-large"
-            )
-            let sOffer = ClipOfferPayload(
-                transferID: UUID(),
-                originPeerID: "aa-c-cli",
-                kind: .image,
-                sha256: PairingCrypto.sha256Hex(smallSecret),
-                totalBytes: UInt64(smallSecret.count),
-                chunkCount: 1,
-                isConcealed: true,
-                mimeHint: "image/png",
-                summary: "secret-small"
-            )
-            client.sendClipboard(offer: lOffer, source: .inline(largeSecret), expectedPeerID: "zz-c-srv")
-            client.sendClipboard(offer: sOffer, source: .inline(smallSecret), expectedPeerID: "zz-c-srv")
+            let lOffer = ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .image, sha256: PairingCrypto.sha256Hex(largeSecret), totalBytes: UInt64(largeSecret.count), chunkCount: 32, isConcealed: true, mimeHint: "image/png", summary: "secret-large")
+            let sOffer = ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .image, sha256: PairingCrypto.sha256Hex(smallSecret), totalBytes: UInt64(smallSecret.count), chunkCount: 1, isConcealed: true, mimeHint: "image/png", summary: "secret-small")
+            let rejectedCount = LockedBox(0)
+            client.sendClipboard(offer: lOffer, source: .inline(largeSecret), expectedPeerID: srvID.peerID) { res in
+                if case .rejected = res { rejectedCount.mutate { $0 += 1 } }
+            }
+            client.sendClipboard(offer: sOffer, source: .inline(smallSecret), expectedPeerID: srvID.peerID) { res in
+                if case .rejected = res { rejectedCount.mutate { $0 += 1 } }
+            }
             client.cancelConcealedClipboardTransfers()
-            try check(sCol.clipSem.wait(timeout: .now() + 0.8) == .timedOut, "Sender dual-lane concealed cancel must deliver ZERO concealed clips even when receiver accepts concealed")
+            let afterLocalCancel = client.transferCountersSnapshot
+            try check(afterLocalCancel.activeOutbound == 0 && afterLocalCancel.queuedOutbound == 0 && afterLocalCancel.deferredOutbound == 0, "Sender slots must be empty after concealed cancel (N05/#10), got \(afterLocalCancel)")
+            try check(sCol.clipSem.wait(timeout: .now() + 0.7) == .timedOut, "Sender dual-lane concealed cancel must deliver ZERO concealed clips")
 
-            // 10b (F04): Receiver disables concealed -> sends remote `.transferCancel` -> sender aborts its outbound concealed transfer!
+            // 10b (F04): Receiver disables concealed -> sends remote `.transferCancel` -> assert sender slot drops to 0!
             client.setConcealedSyncEnabled(true)
             server.setConcealedSyncEnabled(false)
             Thread.sleep(forTimeInterval: 0.1)
-            let remoteCancelOffer = ClipOfferPayload(
-                transferID: UUID(),
-                originPeerID: "aa-c-cli",
-                kind: .image,
-                sha256: PairingCrypto.sha256Hex(largeSecret),
-                totalBytes: UInt64(largeSecret.count),
-                chunkCount: UInt32((largeSecret.count + MacLinkConstants.defaultChunkSize - 1) / MacLinkConstants.defaultChunkSize),
-                isConcealed: true,
-                mimeHint: "image/png",
-                summary: "secret-remote-cancel"
-            )
-            client.sendClipboard(offer: remoteCancelOffer, source: .inline(largeSecret), expectedPeerID: "zz-c-srv")
-            try check(sCol.clipSem.wait(timeout: .now() + 0.8) == .timedOut, "Receiver-rejected concealed clip must trigger remote cancel and zero delivery (F04)")
+            let hugeSecret = Data(repeating: 0x4D, count: 48 * 1024 * 1024)
+            let remoteCancelOffer = ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .image, sha256: PairingCrypto.sha256Hex(hugeSecret), totalBytes: UInt64(hugeSecret.count), chunkCount: 96, isConcealed: true, mimeHint: "image/png", summary: "secret-remote-cancel")
+            let remoteRejectedSem = DispatchSemaphore(value: 0)
+            client.sendClipboard(offer: remoteCancelOffer, source: .inline(hugeSecret), expectedPeerID: srvID.peerID) { res in
+                if case .rejected = res { remoteRejectedSem.signal() }
+            }
+            try check(remoteRejectedSem.wait(timeout: .now() + 3.0) == .success, "Remote cancel must abort sender transfer and report rejection (F04/#10)")
+            let afterRemoteCancel = client.transferCountersSnapshot
+            try check(afterRemoteCancel.activeOutbound == 0, "Sender activeOutbound must be 0 after remote cancel, got \(afterRemoteCancel)")
+            try check(sCol.clipSem.wait(timeout: .now() + 0.6) == .timedOut, "Receiver-rejected concealed clip must yield zero delivery")
 
-            // Normal clip still flows cleanly afterwards!
+            // Normal clip still flows cleanly!
             let normal = Data("normal-text-ok".utf8)
-            let nOffer = ClipOfferPayload(
-                transferID: UUID(),
-                originPeerID: "aa-c-cli",
-                kind: .text,
-                sha256: PairingCrypto.sha256Hex(normal),
-                totalBytes: UInt64(normal.count),
-                chunkCount: 1,
-                isConcealed: false,
-                mimeHint: "text/plain",
-                summary: "normal"
-            )
-            client.sendClipboard(offer: nOffer, source: .inline(normal), expectedPeerID: "zz-c-srv")
+            let nOffer = ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .text, sha256: PairingCrypto.sha256Hex(normal), totalBytes: UInt64(normal.count), chunkCount: 1, isConcealed: false, mimeHint: "text/plain", summary: "normal")
+            client.sendClipboard(offer: nOffer, source: .inline(normal), expectedPeerID: srvID.peerID)
             try check(sCol.clipSem.wait(timeout: .now() + 3.0) == .success, "Non-concealed clip must still flow normally")
         }
 
-        // 11. S1-12 + F10: INDEPENDENT verification of (a) revocation-only block, (b) allowlist-only block, (c) crypto identity spoof block!
-        run("11. S1-12 & F10 Independent revocation-only, allowlist-only & unsigned spoof rejection") {
+        // 11. S1-12 + F10: Independent revocation-only & allowlist-only (using valid 24-hex pk- ID!)
+        run("11. S1-12 & F10 Independent revocation-only & allowlist-only rejection") {
             let code = "TRUST-11"
             let (srvID, srvKey) = makeCryptoIdentity(name: "TSrv")
             let (cliID, cliKey) = makeCryptoIdentity(name: "TCli")
 
-            // 11a: Revocation-only (`requireTrustedPeersOnly == false`, ONLY `revokedPeerIDs` blocks cliID)
             do {
-                let port: UInt16 = 53954
-                let srv = LinkManager(
-                    localIdentity: srvID,
-                    config: LinkConfig(listenPort: port, pairingCode: code, revokedPeerIDs: [cliID.peerID], requireTrustedPeersOnly: false, requireCryptographicPeerIdentity: true),
-                    deviceSigningKey: srvKey
-                )
-                let cli = LinkManager(
-                    localIdentity: cliID,
-                    config: LinkConfig(listenPort: port + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: port, requireCryptographicPeerIdentity: true),
-                    deviceSigningKey: cliKey
-                )
+                let port: UInt16 = 43954
+                let srv = LinkManager(localIdentity: srvID, config: LinkConfig(listenPort: port, pairingCode: code, revokedPeerIDs: [cliID.peerID], requireTrustedPeersOnly: false), deviceSigningKey: srvKey, enableBonjour: false)
+                let cli = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: port + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: port), deviceSigningKey: cliKey, enableBonjour: false)
                 let sCol = SyncCollector(); let cCol = SyncCollector()
                 srv.delegate = sCol; cli.delegate = cCol
                 srv.start(); Thread.sleep(forTimeInterval: 0.2); cli.start()
                 defer { cli.stop(); srv.stop() }
-                try check(cCol.connectedSem.wait(timeout: .now() + 0.9) == .timedOut, "Revocation-only must block peer (S1-12a)")
+                try check(cCol.connectedSem.wait(timeout: .now() + 0.9) == .timedOut, "Revocation-only must block peer")
             }
 
-            // 11b: Allowlist-only (`revokedPeerIDs == []`, ONLY `requireTrustedPeersOnly == true` blocks unlisted cliID)
             do {
-                let port: UInt16 = 53956
-                let srv = LinkManager(
-                    localIdentity: srvID,
-                    config: LinkConfig(listenPort: port, pairingCode: code, trustedPeerIDs: ["pk-someone-else"], revokedPeerIDs: [], requireTrustedPeersOnly: true, requireCryptographicPeerIdentity: true),
-                    deviceSigningKey: srvKey
-                )
-                let cli = LinkManager(
-                    localIdentity: cliID,
-                    config: LinkConfig(listenPort: port + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: port, requireCryptographicPeerIdentity: true),
-                    deviceSigningKey: cliKey
-                )
+                let port: UInt16 = 43956
+                let otherValidPK = "pk-0123456789abcdef01234567"
+                let srv = LinkManager(localIdentity: srvID, config: LinkConfig(listenPort: port, pairingCode: code, trustedPeerIDs: [otherValidPK], revokedPeerIDs: [], requireTrustedPeersOnly: true), deviceSigningKey: srvKey, enableBonjour: false)
+                let cli = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: port + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: port), deviceSigningKey: cliKey, enableBonjour: false)
                 let sCol = SyncCollector(); let cCol = SyncCollector()
                 srv.delegate = sCol; cli.delegate = cCol
                 srv.start(); Thread.sleep(forTimeInterval: 0.2); cli.start()
                 defer { cli.stop(); srv.stop() }
-                try check(cCol.connectedSem.wait(timeout: .now() + 0.9) == .timedOut, "Allowlist-only must block unlisted peer (S1-12b)")
+                try check(cCol.connectedSem.wait(timeout: .now() + 0.9) == .timedOut, "Allowlist-only must block unlisted peer")
             }
         }
 
-        // 12. S1-11 regression: outbound stall timeout clears active transfer even when inbound connection is alive
+        // 12. S1-11 outbound stall timeout
         run("12. S1-11 Outbound stall timeout triggers onTransferTerminated(false)") {
             let fm = FileManager.default
             let tmp = fm.temporaryDirectory.appendingPathComponent("mla-stall-\(UUID().uuidString)", isDirectory: true)
             defer { try? fm.removeItem(at: tmp) }
             try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
 
-            let testPort: UInt16 = 53958
+            let testPort: UInt16 = 43958
             let code = "STALL-11"
-            let server = LinkManager(
-                localIdentity: PeerIdentity(peerID: "zz-stall-srv", deviceName: "SSrv", osVersion: "macOS"),
-                config: LinkConfig(listenPort: testPort, pairingCode: code)
-            )
-            let client = LinkManager(
-                localIdentity: PeerIdentity(peerID: "aa-stall-cli", deviceName: "SCli", osVersion: "macOS"),
-                config: LinkConfig(listenPort: testPort + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: testPort)
-            )
+            let (srvID, srvKey) = makeCryptoIdentity(name: "SSrv")
+            let (cliID, cliKey) = makeCryptoIdentity(name: "SCli")
+            let server = LinkManager(localIdentity: srvID, config: LinkConfig(listenPort: testPort, pairingCode: code), deviceSigningKey: srvKey, enableBonjour: false)
+            let client = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: testPort + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: testPort), deviceSigningKey: cliKey, enableBonjour: false)
             let sCol = SyncCollector(); let cCol = SyncCollector()
             server.delegate = sCol; client.delegate = cCol
             server.start(); Thread.sleep(forTimeInterval: 0.2); client.start()
             defer { client.stop(); server.stop() }
-
             try check(cCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Handshake failed")
             try check(sCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Server confirm failed")
 
             let bigURL = tmp.appendingPathComponent("stall.mlar")
             try Data(repeating: 0xAA, count: 64 * 1024 * 1024).write(to: bigURL)
-            let offer = FileDropOfferPayload(
-                transferID: UUID(),
-                originPeerID: "aa-stall-cli",
-                sha256: "0000",
-                totalBytes: UInt64(64 * 1024 * 1024),
-                chunkCount: 128,
-                topLevelNames: ["stall.mlar"]
-            )
+            let offer = FileDropOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, sha256: "0000", totalBytes: UInt64(64 * 1024 * 1024), chunkCount: 128, topLevelNames: ["stall.mlar"])
             let termSem = DispatchSemaphore(value: 0)
             let terminatedWithFailure = LockedBox(false)
 
             client.sendFileDrop(
                 offer: offer,
                 source: .file(url: bigURL, byteCount: offer.totalBytes, cleanupAfterSend: true),
-                expectedPeerID: "zz-stall-srv",
+                expectedPeerID: srvID.peerID,
                 onQueued: { _ in },
                 onAllChunksSent: nil,
                 onTransferTerminated: { ok in
@@ -974,8 +1199,8 @@ struct MacLinkSelftestMain {
             try check(terminatedWithFailure.value, "Expected failure termination flag")
         }
 
-        // 13. S1-A + S0-04 + F21 + F22: Large TIFF->PNG transcode replay, corrupted cache reject, AND raw TIFF replay format fidelity
-        run("13. S1-A, S0-04 & F22 Large TIFF->PNG cachedFile replay, corrupted reject & raw TIFF format fidelity") {
+        // 13. S1-A + S0-04 + F21 + F22
+        run("13. S1-A, S0-04, F21 & F22 Large TIFF->PNG replay, corrupted reject, honest status & raw TIFF fidelity") {
             let noisyTiff = try makeSyntheticTIFF(width: 1100, height: 900, noisy: true)
             try check(noisyTiff.count > 2 * 1024 * 1024, "Synthetic noisy TIFF should exceed 2 MiB")
             let origTiffSHA = PairingCrypto.sha256Hex(noisyTiff)
@@ -988,27 +1213,18 @@ struct MacLinkSelftestMain {
 
                 let engine = ClipboardEngine(localPeerID: "mac-rx", settings: ClipboardSettings(), pasteboard: pb)
                 engine.activeRemotePeerIDProvider = { "mac-tx" }
-                engine.onOutboundReady = { payload in replayedPayloads.mutate { $0.append(payload) } }
+                engine.onOutboundReady = { payload, done in
+                    replayedPayloads.mutate { $0.append(payload) }
+                    done(.sentToWire)
+                }
                 engine.onStatusNotice = { msg in notices.mutate { $0.append(msg) } }
 
-                let offer = ClipOfferPayload(
-                    transferID: UUID(),
-                    originPeerID: "mac-tx",
-                    kind: .image,
-                    sha256: origTiffSHA,
-                    totalBytes: UInt64(noisyTiff.count),
-                    chunkCount: UInt32((noisyTiff.count + MacLinkConstants.defaultChunkSize - 1) / MacLinkConstants.defaultChunkSize),
-                    isConcealed: false,
-                    mimeHint: "image/tiff",
-                    summary: "大图TIFF测试"
-                )
+                let offer = ClipOfferPayload(transferID: UUID(), originPeerID: "mac-tx", kind: .image, sha256: origTiffSHA, totalBytes: UInt64(noisyTiff.count), chunkCount: UInt32((noisyTiff.count + MacLinkConstants.defaultChunkSize - 1) / MacLinkConstants.defaultChunkSize), isConcealed: false, mimeHint: "image/tiff", summary: "大图TIFF测试")
                 engine.applyRemoteTransfer(offer: offer, hlc: HLCStamp(timestampMs: 9999999, counter: 1), payload: .inline(noisyTiff))
                 try check(pumpMainRunLoop(until: { !engine.history.isEmpty }, timeout: 8.0), "Received large TIFF must record into history")
 
                 let item = engine.history[0]
-                guard case .cachedFile(let cachedURL) = item.storage else {
-                    throw TestFailure(message: "Expected .cachedFile storage")
-                }
+                guard case .cachedFile(let cachedURL) = item.storage else { throw TestFailure(message: "Expected .cachedFile storage") }
                 defer { try? FileManager.default.removeItem(at: cachedURL) }
                 try check(item.storedSHA256 != origTiffSHA, "storedSHA256 must reflect transcoded PNG digest")
 
@@ -1025,18 +1241,9 @@ struct MacLinkSelftestMain {
                 try check(pumpMainRunLoop(until: { !engine.history[0].canReplay }, timeout: 4.0), "Corrupted cache must be invalidated")
                 try check(replayedPayloads.value.count == prevCount, "Corrupted cache must NEVER broadcast")
 
-                // F22: Raw local TIFF replay must NEVER write raw TIFF bytes into `.png` pasteboard type!
                 let smallTiff = try makeSyntheticTIFF(width: 64, height: 48, noisy: false)
                 let tiffSHA = PairingCrypto.sha256Hex(smallTiff)
-                let rawTiffItem = ClipboardHistoryItem(
-                    kind: .image,
-                    summary: "本地原始TIFF",
-                    byteCount: smallTiff.count,
-                    fromRemote: false,
-                    storage: .inline(smallTiff),
-                    sha256: tiffSHA,
-                    storedSHA256: tiffSHA
-                )
+                let rawTiffItem = ClipboardHistoryItem(kind: .image, summary: "本地原始TIFF", byteCount: smallTiff.count, fromRemote: false, storage: .inline(smallTiff), sha256: tiffSHA, storedSHA256: tiffSHA)
                 engine.settings.wechatDualWriteEnabled = false
                 let beforeTiffReplay = replayedPayloads.value.count
                 engine.replayHistoryItem(rawTiffItem)
@@ -1048,7 +1255,7 @@ struct MacLinkSelftestMain {
             }
         }
 
-        // 14. S0-09 + S1-08: Finder capture offline reject + history replay cancels in-flight Finder pack
+        // 14. S0-09 + S1-08
         run("14. S0-09 & S1-08 Disconnected Finder capture rejected & in-flight Finder pack cancelled by history replay") {
             let fm = FileManager.default
             let tmp = fm.temporaryDirectory.appendingPathComponent("mla-t14-\(UUID().uuidString)", isDirectory: true)
@@ -1065,7 +1272,10 @@ struct MacLinkSelftestMain {
 
                 let engine = ClipboardEngine(localPeerID: "mac-a", settings: ClipboardSettings(), pasteboard: pb)
                 engine.activeRemotePeerIDProvider = { currentPeer.value }
-                engine.onOutboundReady = { payload in sentOffers.mutate { $0.append(payload.offer) } }
+                engine.onOutboundReady = { payload, done in
+                    sentOffers.mutate { $0.append(payload.offer) }
+                    done(.sentToWire)
+                }
 
                 try check(!engine.scheduleLocalFileBroadcastForTesting(urls: [sampleFile]), "Offline Finder capture must reject")
 
@@ -1073,14 +1283,7 @@ struct MacLinkSelftestMain {
                 try check(engine.scheduleLocalFileBroadcastForTesting(urls: [sampleFile]), "Online Finder capture should schedule")
 
                 let textBytes = Data("newer-history-replay-text".utf8)
-                let textItem = ClipboardHistoryItem(
-                    kind: .text,
-                    summary: "newer-history-replay-text",
-                    byteCount: textBytes.count,
-                    fromRemote: false,
-                    storage: .inline(textBytes),
-                    sha256: PairingCrypto.sha256Hex(textBytes)
-                )
+                let textItem = ClipboardHistoryItem(kind: .text, summary: "newer-history-replay-text", byteCount: textBytes.count, fromRemote: false, storage: .inline(textBytes), sha256: PairingCrypto.sha256Hex(textBytes))
                 engine.replayHistoryItem(textItem)
 
                 _ = pumpMainRunLoop(until: { false }, timeout: 0.8)
@@ -1089,7 +1292,7 @@ struct MacLinkSelftestMain {
             }
         }
 
-        // 15. F01 + F02: REAL pollTick + 130ms debounce tests (concealed off->on during debounce AND offline/peer-switch during debounce!)
+        // 15. F01 + F02
         run("15. F01 & F02 Real pollTick debounce: concealed toggle off->on & offline/peer-switch freeze") {
             try MainActor.assumeIsolated {
                 let sent = LockedBox<[OutboundClipboardPayload]>([])
@@ -1099,9 +1302,11 @@ struct MacLinkSelftestMain {
 
                 let engine = ClipboardEngine(localPeerID: "mac-local", settings: ClipboardSettings(), pasteboard: pb)
                 engine.activeRemotePeerIDProvider = { currentPeer.value }
-                engine.onOutboundReady = { p in sent.mutate { $0.append(p) } }
+                engine.onOutboundReady = { p, done in
+                    sent.mutate { $0.append(p) }
+                    done(.sentToWire)
+                }
 
-                // 15a (F01): Write concealed secret -> pollTick -> disable then RE-ENABLE password sync during 130ms debounce -> MUST NOT send!
                 pb.clearContents()
                 let secretItem = NSPasteboardItem()
                 secretItem.setString("TopSecret-Password-123", forType: .string)
@@ -1114,7 +1319,6 @@ struct MacLinkSelftestMain {
                 _ = pumpMainRunLoop(until: { false }, timeout: 0.25)
                 try check(sent.value.isEmpty, "Old concealed debounce task MUST NOT resurrect after off->on toggle (F01)")
 
-                // 15b (F02 offline->online): Offline at pollTick -> connect to mac-B during 130ms debounce -> MUST NOT deliver!
                 currentPeer.value = nil
                 pb.clearContents()
                 pb.setString("Offline-Copied-Text", forType: .string)
@@ -1123,7 +1327,6 @@ struct MacLinkSelftestMain {
                 _ = pumpMainRunLoop(until: { false }, timeout: 0.25)
                 try check(sent.value.isEmpty, "Content copied while offline MUST NOT deliver to peer connected during debounce (F02)")
 
-                // 15c (F02 peer A -> peer B switch): Connected to mac-A at pollTick -> switch to mac-B during debounce -> MUST NOT deliver to mac-B!
                 currentPeer.value = "mac-A"
                 pb.clearContents()
                 pb.setString("Copied-For-MacA-Only", forType: .string)
@@ -1132,7 +1335,6 @@ struct MacLinkSelftestMain {
                 _ = pumpMainRunLoop(until: { false }, timeout: 0.25)
                 try check(sent.value.isEmpty, "Content copied while connected to A MUST NOT deliver to B after mid-debounce switch (F02)")
 
-                // 15d: Stable connection to mac-B -> MUST deliver to mac-B!
                 pb.clearContents()
                 pb.setString("Stable-For-MacB", forType: .string)
                 engine.triggerPollTickForTesting()
@@ -1141,36 +1343,109 @@ struct MacLinkSelftestMain {
             }
         }
 
-        // 16. F06 + F12: End-to-end PayloadMemoryLease accounting AND cross-process PID-isolated temp directory sweep!
-        run("16. F06 & F12 PayloadMemoryLease end-to-end budget & PID-isolated cross-process temp cleanup") {
+        // 16. F06 + F12 STRENGTHENED: REAL ClipboardEngine image lease + lstat fail-closed + legacy flat files NOT age-deleted!
+        run("16. F06 & F12 Real ClipboardEngine image memory lease, fail-closed readyDirectoryBytes & PID-only sweep") {
             let fm = FileManager.default
             let tmp = fm.temporaryDirectory.appendingPathComponent("mla-t16-\(UUID().uuidString)", isDirectory: true)
             defer { try? fm.removeItem(at: tmp) }
             try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
 
-            // 16a (F12): Live PID dir (our own & parent PID) must NOT be deleted; dead PID dir MUST be reclaimed!
+            // 16a (F12): Live PID dir NOT deleted; dead PID dir reclaimed; legacy flat files (>2h old) NOT age-deleted!
             let fakeBase = tmp.appendingPathComponent("IncomingReady", isDirectory: true)
             let parentPID = Darwin.getppid()
             let liveDir = fakeBase.appendingPathComponent("pid-\(parentPID)", isDirectory: true)
             let deadDir = fakeBase.appendingPathComponent("pid-999998", isDirectory: true)
+            let legacyFlat = fakeBase.appendingPathComponent("ready-legacy.mlar")
             try fm.createDirectory(at: liveDir, withIntermediateDirectories: true)
             try fm.createDirectory(at: deadDir, withIntermediateDirectories: true)
             try Data("live".utf8).write(to: liveDir.appendingPathComponent("ready-live.mlar"))
             try Data("dead".utf8).write(to: deadDir.appendingPathComponent("ready-dead.mlar"))
+            try Data("legacy".utf8).write(to: legacyFlat)
+            try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-7200)], ofItemAtPath: legacyFlat.path)
 
             LinkManager.sweepDeadProcessTempDirectories(in: fakeBase)
             try check(fm.fileExists(atPath: liveDir.appendingPathComponent("ready-live.mlar").path), "Live process temp dir MUST NOT be deleted (F12)")
+            try check(fm.fileExists(atPath: legacyFlat.path), "Legacy flat file MUST NOT be age-deleted without process ownership proof (F12)")
             if Darwin.kill(999998, 0) != 0 && errno == ESRCH {
-                try check(!fm.fileExists(atPath: deadDir.path), "Dead process temp dir MUST be reclaimed immediately (F12)")
+                try check(!fm.fileExists(atPath: deadDir.path), "Dead process temp dir MUST be reclaimed (F12)")
             }
 
-            // 16b (F06): Inbound memory budget remains accounted while consumer retains lease, and drops to 0 on release!
-            let port: UInt16 = 53962
+            // 16b (F06): Fail-closed disk budget when `IncomingReady` is corrupted into a regular file instead of directory!
+            let badCacheRoot = tmp.appendingPathComponent("bad-cache", isDirectory: true)
+            try fm.createDirectory(at: badCacheRoot, withIntermediateDirectories: true)
+            try Data("not-a-dir".utf8).write(to: badCacheRoot.appendingPathComponent("IncomingReady"))
+            let (dummyID, dummyKey) = makeCryptoIdentity(name: "BadCache")
+            let badMgr = LinkManager(localIdentity: dummyID, config: LinkConfig(listenPort: 43960, pairingCode: "X"), deviceSigningKey: dummyKey, cacheBaseDirectory: badCacheRoot, enableBonjour: false)
+            try check(badMgr.readyDirectoryBytesForTesting() == nil, "Non-directory IncomingReady must fail closed (return nil) (F06)")
+
+            // 16c (F06 REAL ClipboardEngine image consumption chain!)
+            let port: UInt16 = 43962
             let code = "LEASE-06"
-            let server = LinkManager(localIdentity: PeerIdentity(peerID: "zz-l-srv", deviceName: "LSrv", osVersion: "macOS"), config: LinkConfig(listenPort: port, pairingCode: code))
-            let client = LinkManager(localIdentity: PeerIdentity(peerID: "aa-l-cli", deviceName: "LCli", osVersion: "macOS"), config: LinkConfig(listenPort: port + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: port))
+            let (srvID, srvKey) = makeCryptoIdentity(name: "LSrv")
+            let (cliID, cliKey) = makeCryptoIdentity(name: "LCli")
+            let server = LinkManager(localIdentity: srvID, config: LinkConfig(listenPort: port, pairingCode: code), deviceSigningKey: srvKey, cacheBaseDirectory: tmp.appendingPathComponent("srv-cache"), enableBonjour: false)
+            let client = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: port + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: port), deviceSigningKey: cliKey, cacheBaseDirectory: tmp.appendingPathComponent("cli-cache"), enableBonjour: false)
+            let sCol = SyncCollector(); let cCol = SyncCollector()
+            let leaseHeldDuringImageWork = LockedBox(false)
+            let imageCommitDone = LockedBox(false)
+
+            let tiffImg = try makeSyntheticTIFF(width: 900, height: 600, noisy: false)
+            guard let pngImg = ImageTranscoder.transcodeToPNG(tiffImg) else { throw TestFailure(message: "PNG generation failed") }
+
+            MainActor.assumeIsolated {
+                let pb = NSPasteboard.withUniqueName()
+                let engine = ClipboardEngine(localPeerID: srvID.peerID, settings: ClipboardSettings(), pasteboard: pb, concealedPolicy: server.concealedPolicy)
+                sCol.onClipReceived = { transfer in
+                    let memLease = transfer.memoryLease
+                    Task { @MainActor in
+                        engine.applyRemoteTransfer(
+                            offer: transfer.offer,
+                            hlc: transfer.hlc,
+                            payload: transfer.payload,
+                            capturedConcealedEpoch: transfer.capturedConcealedEpoch,
+                            onPayloadConsumed: {
+                                memLease?.release()
+                                imageCommitDone.value = true
+                            }
+                        )
+                        // Immediately after applyRemoteTransfer returns, image async work is still in flight -> lease MUST still be held!
+                        if server.activeDeliveredInboundMemoryBytes == UInt64(pngImg.count) {
+                            leaseHeldDuringImageWork.value = true
+                        }
+                    }
+                }
+                server.delegate = sCol; client.delegate = cCol
+                server.start(); Thread.sleep(forTimeInterval: 0.2); client.start()
+                defer { client.stop(); server.stop(); pb.releaseGlobally() }
+
+                let okConn = cCol.connectedSem.wait(timeout: .now() + 5.0) == .success && sCol.connectedSem.wait(timeout: .now() + 5.0) == .success
+                guard okConn else { return }
+
+                let offer = ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .image, sha256: PairingCrypto.sha256Hex(pngImg), totalBytes: UInt64(pngImg.count), chunkCount: UInt32((pngImg.count + MacLinkConstants.defaultChunkSize - 1) / MacLinkConstants.defaultChunkSize), isConcealed: false, mimeHint: "image/png", summary: "real-image-lease")
+                client.sendClipboard(offer: offer, source: .inline(pngImg), expectedPeerID: srvID.peerID)
+                _ = pumpMainRunLoop(until: { imageCommitDone.value && !engine.history.isEmpty }, timeout: 8.0)
+            }
+            try check(leaseHeldDuringImageWork.value, "Real ClipboardEngine PNG image path must retain memory lease until commit completes (F06)")
+            try check(imageCommitDone.value && server.activeDeliveredInboundMemoryBytes == 0, "Memory lease must release cleanly to 0 after image pasteboard commit (F06)")
+        }
+
+        // 17. F14 STRENGTHENED: Hot policy update DURING an active streaming 24 MiB fileDrop!
+        run("17. F14 Hot trust-policy update DURING active 24 MiB transfer keeps connection & transfer uninterrupted") {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("mla-t17-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fm.removeItem(at: tmp) }
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+            let port: UInt16 = 43966
+            let code = "HOT-14"
+            let (srvID, srvKey) = makeCryptoIdentity(name: "HotSrv")
+            let (cliID, cliKey) = makeCryptoIdentity(name: "HotCli")
+            var srvCfg = LinkConfig(listenPort: port, pairingCode: code)
+            let server = LinkManager(localIdentity: srvID, config: srvCfg, deviceSigningKey: srvKey, cacheBaseDirectory: tmp.appendingPathComponent("srv"), enableBonjour: false)
+            let client = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: port + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: port), deviceSigningKey: cliKey, cacheBaseDirectory: tmp.appendingPathComponent("cli"), enableBonjour: false)
             let sCol = SyncCollector()
-            sCol.retainLeases = true
+            sCol.postUnpackAckManager = server
+            sCol.unpackRoot = tmp.appendingPathComponent("unpack")
             let cCol = SyncCollector()
             server.delegate = sCol; client.delegate = cCol
             server.start(); Thread.sleep(forTimeInterval: 0.2); client.start()
@@ -1178,120 +1453,507 @@ struct MacLinkSelftestMain {
             try check(cCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Handshake failed")
             try check(sCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Server confirm failed")
 
-            let payload = Data(repeating: 0x7A, count: 256 * 1024)
-            let offer = ClipOfferPayload(
-                transferID: UUID(),
-                originPeerID: "aa-l-cli",
-                kind: .text,
-                sha256: PairingCrypto.sha256Hex(payload),
-                totalBytes: UInt64(payload.count),
-                chunkCount: 1,
-                isConcealed: false,
-                mimeHint: "text/plain",
-                summary: "lease-test"
-            )
-            client.sendClipboard(offer: offer, source: .inline(payload), expectedPeerID: "zz-l-srv")
-            try check(sCol.clipSem.wait(timeout: .now() + 3.0) == .success, "Clip not received")
-            try check(server.activeDeliveredInboundMemoryBytes == UInt64(payload.count), "Memory lease must remain charged while retained (F06)")
-            sCol.releaseAllClipLeases()
-            try check(server.activeDeliveredInboundMemoryBytes == 0, "Memory lease must return to 0 after release (F06)")
-        }
-
-        // 17. F14: Hot policy update (updating trustedPeerIDs) MUST NOT tear down healthy active connection!
-        run("17. F14 Hot trust-policy update keeps healthy connection & active transfer alive without reconnect") {
-            let port: UInt16 = 53966
-            let code = "HOT-14"
-            var srvCfg = LinkConfig(listenPort: port, pairingCode: code)
-            let server = LinkManager(localIdentity: PeerIdentity(peerID: "zz-hot-srv", deviceName: "HotSrv", osVersion: "macOS"), config: srvCfg)
-            let client = LinkManager(localIdentity: PeerIdentity(peerID: "aa-hot-cli", deviceName: "HotCli", osVersion: "macOS"), config: LinkConfig(listenPort: port + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: port))
-            let sCol = SyncCollector(); let cCol = SyncCollector()
-            server.delegate = sCol; client.delegate = cCol
-            server.start(); Thread.sleep(forTimeInterval: 0.2); client.start()
-            defer { client.stop(); server.stop() }
-            try check(cCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Handshake failed")
-            try check(sCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Server confirm failed")
+            let srcFile = tmp.appendingPathComponent("hot24.bin")
+            try Data(repeating: 0x6B, count: 24 * 1024 * 1024).write(to: srcFile)
+            let archURL = tmp.appendingPathComponent("hot24.mlar")
+            let art = try DirectoryArchive.packToFile(urls: [srcFile], destinationArchiveURL: archURL)
+            let offer = FileDropOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, sha256: art.sha256, totalBytes: art.archiveByteCount, chunkCount: UInt32((art.archiveByteCount + UInt64(MacLinkConstants.defaultChunkSize) - 1) / UInt64(MacLinkConstants.defaultChunkSize)), topLevelNames: art.topLevelNames)
 
             let statesBefore = sCol.states.count
-            srvCfg.trustedPeerIDs.insert("aa-hot-cli")
-            server.updateConfig(srvCfg)
-            Thread.sleep(forTimeInterval: 0.25)
+            let qSem = DispatchSemaphore(value: 0)
+            client.sendFileDrop(offer: offer, source: .file(url: archURL, byteCount: art.archiveByteCount, cleanupAfterSend: true), expectedPeerID: srvID.peerID, onQueued: { _ in qSem.signal() })
+            _ = qSem.wait(timeout: .now() + 2.0)
 
-            // Verify zero `.listening`/`.idle` teardown happened AND immediate clip delivery succeeds!
+            // Mutate trustedPeerIDs mid-stream!
+            srvCfg.trustedPeerIDs.insert(cliID.peerID)
+            server.updateConfig(srvCfg)
+
+            try check(cCol.ackSem.wait(timeout: .now() + 12.0) == .success, "In-flight 24 MiB transfer must finish after hot policy update (F14)")
+            try check(cCol.acks.last?.succeeded == true && sCol.lastUnpackOK, "In-flight 24 MiB transfer must unpack cleanly")
             let statesAfter = sCol.states.dropFirst(statesBefore)
             let dropped = statesAfter.contains { if case .listening = $0 { return true }; if case .idle = $0 { return true }; return false }
-            try check(!dropped, "Hot trustedPeerIDs update MUST NOT tear down healthy active connection (F14)")
-
-            let msg = Data("still-connected-after-hot-update".utf8)
-            client.sendClipboard(
-                offer: ClipOfferPayload(transferID: UUID(), originPeerID: "aa-hot-cli", kind: .text, sha256: PairingCrypto.sha256Hex(msg), totalBytes: UInt64(msg.count), chunkCount: 1, isConcealed: false, mimeHint: "text/plain", summary: "hot"),
-                source: .inline(msg),
-                expectedPeerID: "zz-hot-srv"
-            )
-            try check(sCol.clipSem.wait(timeout: .now() + 3.0) == .success, "Clip must flow immediately over uninterrupted link")
+            try check(!dropped, "Hot policy update MUST NOT tear down active streaming connection (F14)")
+            if let dropURL = sCol.drops.last?.drop.archiveURL { try? fm.removeItem(at: dropURL) }
         }
 
-        // 18. F13 + F09: Pre-handshake EOF candidate enters cooldown and fails over immediately to healthy candidate + fair large/small interleaving!
-        run("18. F13 & F09 Pre-handshake EOF candidate failover to healthy peer & weighted fair interleaving") {
-            let badPort: UInt16 = 53970
-            let goodPort: UInt16 = 53972
+        // 18. F13 + F09 STRENGTHENED: Atomic multi-candidate failover + unrelated pending inbound + STRICT fair-chunk order check!
+        run("18. F13 & F09 Atomic EOF failover (with pending inbound) & strict <=3 small-chunk fair interleaving order") {
+            let badPort: UInt16 = 43970
+            let goodPort: UInt16 = 43972
             let code = "FAILOVER-18"
+            let ((cliID, cliKey), (goodID, goodKey)) = makeSortedCryptoPair(lowName: "FailoverCli", highName: "GoodSrv")
 
-            // 18a (F13): Bad server accepts TCP and immediately closes (simulates EOF on rejected handshake!)
+            let badHits = LockedBox(0)
             let badListener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: badPort)!)
             let badQueue = DispatchQueue(label: "test.bad.eof")
             badListener.newConnectionHandler = { conn in
+                badHits.mutate { $0 += 1 }
                 conn.start(queue: badQueue)
                 badQueue.asyncAfter(deadline: .now() + 0.05) { conn.cancel() }
             }
             badListener.start(queue: badQueue)
             defer { badListener.cancel() }
 
-            // Good server on second sorted candidate peerID ("zz-2-good" > "zz-1-bad")
-            let goodServer = LinkManager(
-                localIdentity: PeerIdentity(peerID: "zz-2-good", deviceName: "GoodSrv", osVersion: "macOS"),
-                config: LinkConfig(listenPort: goodPort, pairingCode: code)
-            )
-            let client = LinkManager(
-                localIdentity: PeerIdentity(peerID: "aa-0-cli", deviceName: "FailoverCli", osVersion: "macOS"),
-                config: LinkConfig(listenPort: goodPort + 1, pairingCode: code)
-            )
-            let gCol = SyncCollector(); let cCol = SyncCollector()
-            goodServer.delegate = gCol; client.delegate = cCol
-            goodServer.start(); Thread.sleep(forTimeInterval: 0.2); client.start()
-            defer { client.stop(); goodServer.stop() }
+            // Raw v3 listener for good peer so we can record exact wire frame order for strict F09 verification!
+            let goodQueue = DispatchQueue(label: "test.good.v3")
+            let goodListener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: goodPort)!)
+            let wireOrder = LockedBox<[String]>([])
+            let allDoneSem = DispatchSemaphore(value: 0)
+            let largeChunkCountBox = LockedBox(0)
+            let smallOfferCountBox = LockedBox(0)
+            let largeTransferID = UUID()
+            let goodSessions = LockedBox<[RawV3TestPeerSession]>([])
+            let clientConnectedOnce = DispatchSemaphore(value: 0)
 
-            // Register bad peer FIRST in sort order ("zz-1-bad") and good peer SECOND ("zz-2-good")!
-            client.registerDiscoveredEndpointForTesting(peerID: "zz-1-bad", name: "BadPeer", host: "127.0.0.1", port: badPort)
-            client.registerDiscoveredEndpointForTesting(peerID: "zz-2-good", name: "GoodPeer", host: "127.0.0.1", port: goodPort)
+            goodListener.newConnectionHandler = { conn in
+                let peerSess = RawV3TestPeerSession(conn: conn, queue: goodQueue, serverIdentity: goodID, serverKey: goodKey, pairingCode: code) { sess, frame in
+                    if frame.type == .handshakeConfirm {
+                        clientConnectedOnce.signal()
+                    } else if frame.type == .ping {
+                        sess.sendEncrypted(type: .pong, payload: frame.payload)
+                    } else if frame.type == .clipOffer {
+                        if let off = try? JSONDecoder().decode(ClipOfferPayload.self, from: frame.payload), off.kind == .text {
+                            smallOfferCountBox.mutate { $0 += 1 }
+                        }
+                    } else if frame.type == .clipChunk {
+                        if let (tid, _, _) = try? FrameCodec.decodeChunkPayload(frame.payload) {
+                            if tid == largeTransferID {
+                                wireOrder.mutate { $0.append("L") }
+                                largeChunkCountBox.mutate { $0 += 1 }
+                            } else {
+                                wireOrder.mutate { $0.append("S") }
+                            }
+                            if largeChunkCountBox.value >= 16 && smallOfferCountBox.value >= 8 {
+                                // wait for commits below
+                            }
+                        }
+                    } else if frame.type == .clipCommit {
+                        let doneNow = wireOrder.value.filter { $0 == "L" }.count == 16 && wireOrder.value.filter { $0 == "S" }.count == 8
+                        if doneNow { allDoneSem.signal() }
+                    }
+                }
+                goodSessions.mutate { $0.append(peerSess) }
+                peerSess.start()
+            }
+            goodListener.start(queue: goodQueue)
+            defer { goodListener.cancel(); goodSessions.value.forEach { $0.close() } }
 
-            try check(cCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Client must fail over past EOF candidate to healthy peer (F13)")
-            try check(cCol.lastConnectedPeerID == "zz-2-good", "Expected failover to zz-2-good, got \(cCol.lastConnectedPeerID)")
+            let clientPort: UInt16 = 43973
+            let client = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: clientPort, pairingCode: code), deviceSigningKey: cliKey, enableBonjour: false)
+            let cCol = SyncCollector()
+            client.delegate = cCol
+            client.start()
+            defer { client.stop() }
+            Thread.sleep(forTimeInterval: 0.2)
 
-            // 18b (F09): Stream a 4 MiB large clipboard image while firing 6 consecutive small texts -> BOTH complete cleanly!
-            let bigData = Data(repeating: 0x5A, count: 4 * 1024 * 1024)
-            let bigOffer = ClipOfferPayload(
-                transferID: UUID(),
-                originPeerID: "aa-0-cli",
-                kind: .image,
-                sha256: PairingCrypto.sha256Hex(bigData),
-                totalBytes: UInt64(bigData.count),
-                chunkCount: 8,
-                isConcealed: false,
-                mimeHint: "image/png",
-                summary: "fair-large"
-            )
-            client.sendClipboard(offer: bigOffer, source: .inline(bigData), expectedPeerID: "zz-2-good")
-            for i in 0..<6 {
+            // Open an unrelated silent inbound TCP connection to client so `pendingByID` is NON-EMPTY during failover!
+            let silentInbound = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: clientPort)!, using: .tcp)
+            silentInbound.start(queue: badQueue)
+            defer { silentInbound.cancel() }
+            Thread.sleep(forTimeInterval: 0.1)
+
+            // Register BOTH endpoints atomically: "bonjour-1-bad" strictly sorts BEFORE "bonjour-2-good"!
+            client.registerDiscoveredEndpointsForTesting([
+                (peerID: "bonjour-1-bad", name: "BadPeer", host: "127.0.0.1", port: badPort),
+                (peerID: "bonjour-2-good", name: "GoodPeer", host: "127.0.0.1", port: goodPort),
+            ])
+
+            try check(cCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Client must fail over past EOF candidate even with pending inbound (F13)")
+            try check(clientConnectedOnce.wait(timeout: .now() + 2.0) == .success, "Good v3 server must receive handshakeConfirm")
+            try check(badHits.value >= 1, "Atomic registration must dial bad candidate FIRST before failover (N05/#18)")
+            try check(cCol.lastConnectedPeerID == goodID.peerID, "Expected failover to \(goodID.peerID), got \(cCol.lastConnectedPeerID)")
+
+            // 18b (F09): Send 8 MiB (16 chunks) large image + 8 small texts and verify strict <= 3 consecutive S while L remains!
+            let bigData = Data(repeating: 0x5A, count: 8 * 1024 * 1024)
+            let bigOffer = ClipOfferPayload(transferID: largeTransferID, originPeerID: cliID.peerID, kind: .image, sha256: PairingCrypto.sha256Hex(bigData), totalBytes: UInt64(bigData.count), chunkCount: 16, isConcealed: false, mimeHint: "image/png", summary: "fair-large")
+            client.sendClipboard(offer: bigOffer, source: .inline(bigData), expectedPeerID: goodID.peerID)
+            for i in 0..<8 {
                 let small = Data("small-interleave-\(i)".utf8)
-                client.sendClipboard(
-                    offer: ClipOfferPayload(transferID: UUID(), originPeerID: "aa-0-cli", kind: .text, sha256: PairingCrypto.sha256Hex(small), totalBytes: UInt64(small.count), chunkCount: 1, isConcealed: false, mimeHint: "text/plain", summary: "s\(i)"),
-                    source: .inline(small),
-                    expectedPeerID: "zz-2-good"
-                )
+                client.sendClipboard(offer: ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .text, sha256: PairingCrypto.sha256Hex(small), totalBytes: UInt64(small.count), chunkCount: 1, isConcealed: false, mimeHint: "text/plain", summary: "s\(i)"), source: .inline(small), expectedPeerID: goodID.peerID)
             }
-            for _ in 0..<7 {
-                try check(gCol.clipSem.wait(timeout: .now() + 6.0) == .success, "All 7 interleaved clips (1 large + 6 small) must complete cleanly (F09)")
+            try check(allDoneSem.wait(timeout: .now() + 8.0) == .success, "All 16 large + 8 small chunks must complete")
+            let order = wireOrder.value
+            var maxConsecutiveSWhileLRemains = 0
+            var curS = 0
+            var seenL = 0
+            for ch in order {
+                if ch == "L" {
+                    seenL += 1
+                    curS = 0
+                } else {
+                    if seenL < 16 {
+                        curS += 1
+                        maxConsecutiveSWhileLRemains = max(maxConsecutiveSWhileLRemains, curS)
+                    }
+                }
             }
+            try check(maxConsecutiveSWhileLRemains <= MacLinkConstants.smallFramesPerFairLargeChunk, "Small chunks exceeded strict fair cap of 3 while large stream active (got \(maxConsecutiveSWhileLRemains), order=\(order.joined())) (F09)")
+        }
+
+        // 19. F08 + N03: Reject v2 handshake, reject v0.1.3 ping-as-upgrade-confirm, AND verify NFC vs NFD pairing code restart!
+        run("19. F08 & N03 Protocol v3 strictness, no v0.1.3 upgrade fallback & UTF-8 pairingCode comparison") {
+            let (idA, keyA) = makeCryptoIdentity(name: "V3A")
+            let (idB, keyB) = makeCryptoIdentity(name: "V3B")
+            let v2ID = PeerIdentity(peerID: idA.peerID, deviceName: "OldV2", osVersion: "15.8", protocolVersion: 2, identityPublicKey: idA.identityPublicKey)
+            var v2Rejected = false
+            do { _ = try PairingCrypto.makeClientInit(identity: v2ID, pairingCode: "CODE-3", signingKey: keyA) } catch MacLinkError.unsupportedProtocolVersion(2) { v2Rejected = true }
+            try check(v2Rejected, "Protocol v2 must be rejected in v3 (F08)")
+
+            // N03: NFC vs NFD canonically-equivalent strings MUST compare unequal in LinkConfig!
+            let cfgNFC = LinkConfig(listenPort: 43974, pairingCode: "caf\u{00E9}")
+            let cfgNFD = LinkConfig(listenPort: 43974, pairingCode: "cafe\u{0301}")
+            try check(cfgNFC != cfgNFD, "LinkConfig must compare pairingCode by UTF-8 bytes, not Unicode canonical equivalence (N03)")
+
+            // Real updateConfig NFC -> NFD reconnect rejection test!
+            let port: UInt16 = 43974
+            let srv = LinkManager(localIdentity: idB, config: LinkConfig(listenPort: port, pairingCode: "caf\u{00E9}"), deviceSigningKey: keyB, enableBonjour: false)
+            let cli = LinkManager(localIdentity: idA, config: LinkConfig(listenPort: port + 1, pairingCode: "caf\u{00E9}", manualPeerHost: "127.0.0.1", manualPeerPort: port), deviceSigningKey: keyA, enableBonjour: false)
+            let sCol = SyncCollector(); let cCol = SyncCollector()
+            srv.delegate = sCol; cli.delegate = cCol
+            srv.start(); Thread.sleep(forTimeInterval: 0.35); cli.start()
+            defer { cli.stop(); srv.stop() }
+            try check(cCol.connectedSem.wait(timeout: .now() + 6.0) == .success, "Initial NFC pairing should connect; cStates=\(cCol.states) sStates=\(sCol.states)")
+            try check(sCol.connectedSem.wait(timeout: .now() + 4.0) == .success, "Server initial NFC confirm should complete")
+            cli.updateConfig(LinkConfig(listenPort: port + 1, pairingCode: "cafe\u{0301}", manualPeerHost: "127.0.0.1", manualPeerPort: port))
+            try check(sCol.authFailSem.wait(timeout: .now() + 8.0) == .success, "NFC -> NFD updateConfig MUST restart & fail auth on NFC server (N03); cStates=\(cCol.states) sStates=\(sCol.states)")
+            Thread.sleep(forTimeInterval: 0.15)
+            try check(cli.activeConnectionSummary == nil, "NFD client must NOT stay connected to NFC server (N03)")
+
+            // F08: Probe receiving `.ping` instead of reverse `handshakeConfirm` MUST NOT promote!
+            let probePort: UInt16 = 43976
+            let pingQueue = DispatchQueue(label: "test.f08.ping")
+            let pingListener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: probePort)!)
+            let pingSessions = LockedBox<[RawV3TestPeerSession]>([])
+            let probeSawPing = DispatchSemaphore(value: 0)
+            let pCode = "PROBE-V3"
+            let (pCliID, pCliKey) = makeCryptoIdentity(name: "PCli")
+            let (pSrvID, pSrvKey) = makeCryptoIdentity(name: "PSrv")
+            pingListener.newConnectionHandler = { conn in
+                let s = RawV3TestPeerSession(conn: conn, queue: pingQueue, serverIdentity: pSrvID, serverKey: pSrvKey, pairingCode: pCode, sendPingInsteadOfUpgradeConfirm: true) { _, frame in
+                    if frame.type == .handshakeConfirm { probeSawPing.signal() }
+                }
+                pingSessions.mutate { $0.append(s) }
+                s.start()
+            }
+            pingListener.start(queue: pingQueue)
+            defer { pingListener.cancel(); pingSessions.value.forEach { $0.close() } }
+
+            let realSrvPort: UInt16 = 43978
+            let realSrv = LinkManager(localIdentity: pSrvID, config: LinkConfig(listenPort: realSrvPort, pairingCode: pCode), deviceSigningKey: pSrvKey, enableBonjour: false)
+            let probeCli = LinkManager(localIdentity: pCliID, config: LinkConfig(listenPort: realSrvPort + 1, pairingCode: pCode, manualPeerHost: "127.0.0.1", manualPeerPort: realSrvPort), deviceSigningKey: pCliKey, enableBonjour: false)
+            let rsCol = SyncCollector(); let pcCol = SyncCollector()
+            realSrv.delegate = rsCol; probeCli.delegate = pcCol
+            realSrv.start(); Thread.sleep(forTimeInterval: 0.2); probeCli.start()
+            defer { probeCli.stop(); realSrv.stop() }
+            try check(pcCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Initial link failed")
+            let statesBefore = pcCol.states.count
+            _ = probeCli.startUpgradeProbeForTesting(targetPeerID: pSrvID.peerID, host: "127.0.0.1", port: probePort)
+            try check(probeSawPing.wait(timeout: .now() + 3.0) == .success, "Fake v0.1.3 ping probe did not complete")
+            Thread.sleep(forTimeInterval: 0.35)
+            // Original connection stays active (zero teardown/reconnect), and the spoofed ping probe must be dropped!
+            let teardownEvents = pcCol.states.dropFirst(statesBefore).filter {
+                if case .listening = $0 { return true }
+                if case .idle = $0 { return true }
+                if case .connecting = $0 { return true }
+                return false
+            }
+            try check(teardownEvents.isEmpty, "v0.1.3 `.ping` frame MUST NOT disturb healthy link (F08), saw \(teardownEvents)")
+            let probeClosed = pingSessions.value.allSatisfy { $0.isClosedFlag }
+            try check(probeClosed, "v0.1.3 `.ping` upgrade probe must be rejected & closed by Protocol v3 client (F08)")
+        }
+
+        // 20. F07 Gap A + Gap B: Old-link EOF before confirm preserves deferred; stale confirm drains cleanly without dropping newer link!
+        run("20. F07 Gap A (old-link EOF before upgrade confirm) & Gap B (stale confirm drains deferred safely)") {
+            let code = "UPGRADE-07"
+            let (srvID, srvKey) = makeCryptoIdentity(name: "UpSrv")
+            let (cliID, cliKey) = makeCryptoIdentity(name: "UpCli")
+            let q = DispatchQueue(label: "test.f07")
+            let portA: UInt16 = 43980
+            let portP: UInt16 = 43982
+            let listenerA = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: portA)!)
+            let listenerP = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: portP)!)
+            let sessA = LockedBox<RawV3TestPeerSession?>(nil)
+            let sessP = LockedBox<RawV3TestPeerSession?>(nil)
+            let gotProbeConfirmSem = DispatchSemaphore(value: 0)
+            let gotDeferredOnPSem = DispatchSemaphore(value: 0)
+            let deferredTextBox = LockedBox<String?>(nil)
+            let deferredChunks = LockedBox<Data>(Data())
+            let deferredExpectedID = LockedBox<UUID?>(nil)
+            let framesOnP = LockedBox<[String]>([])
+
+            listenerA.newConnectionHandler = { conn in
+                let s = RawV3TestPeerSession(conn: conn, queue: q, serverIdentity: srvID, serverKey: srvKey, pairingCode: code) { sess, frame in
+                    if frame.type == .ping { sess.sendEncrypted(type: .pong, payload: frame.payload) }
+                }
+                sessA.value = s; s.start()
+            }
+            let sendConfirmErr = LockedBox<String>("not_sent")
+            listenerP.newConnectionHandler = { conn in
+                let s = RawV3TestPeerSession(conn: conn, queue: q, serverIdentity: srvID, serverKey: srvKey, pairingCode: code, holdUpgradeConfirm: true) { sess, frame in
+                    framesOnP.mutate { $0.append("\(frame.type)") }
+                    if frame.type == .handshakeConfirm {
+                        gotProbeConfirmSem.signal()
+                    } else if frame.type == .ping {
+                        sess.sendEncrypted(type: .pong, payload: frame.payload)
+                    } else if frame.type == .clipOffer {
+                        if let off = try? JSONDecoder().decode(ClipOfferPayload.self, from: frame.payload) {
+                            deferredExpectedID.value = off.transferID
+                            deferredChunks.value = Data()
+                        }
+                    } else if frame.type == .clipChunk {
+                        if let (tid, _, d) = try? FrameCodec.decodeChunkPayload(frame.payload), tid == deferredExpectedID.value {
+                            deferredChunks.mutate { $0.append(d) }
+                        }
+                    } else if frame.type == .clipCommit {
+                        deferredTextBox.value = String(data: deferredChunks.value, encoding: .utf8)
+                        gotDeferredOnPSem.signal()
+                    }
+                }
+                sessP.value = s; s.start()
+            }
+            _ = sendConfirmErr
+            listenerA.start(queue: q); listenerP.start(queue: q)
+            try waitListenerReady(listenerA)
+            try waitListenerReady(listenerP)
+            defer { listenerA.cancel(); listenerP.cancel(); sessA.value?.close(); sessP.value?.close() }
+
+            let cli = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: 43983, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: portA), deviceSigningKey: cliKey, enableBonjour: false)
+            let cCol = SyncCollector()
+            cli.delegate = cCol
+            cli.start()
+            defer { cli.stop() }
+            try check(cCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Initial A connect failed")
+
+            // Initiate upgrade probe P (server holds reverse confirm!)
+            guard let txID = cli.startUpgradeProbeForTesting(targetPeerID: srvID.peerID, host: "127.0.0.1", port: portP) else {
+                throw TestFailure(message: "Failed to start upgrade probe P")
+            }
+            try check(gotProbeConfirmSem.wait(timeout: .now() + 3.0) == .success, "Probe P confirm did not arrive at server")
+            Thread.sleep(forTimeInterval: 0.1)
+
+            // Queue clipboard T while P awaits reverse confirm
+            let deferredPayload = Data("survives-old-link-eof".utf8)
+            let offer = ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .text, sha256: PairingCrypto.sha256Hex(deferredPayload), totalBytes: UInt64(deferredPayload.count), chunkCount: 1, isConcealed: false, mimeHint: "text/plain", summary: "deferred")
+            cli.sendClipboard(offer: offer, source: .inline(deferredPayload), expectedPeerID: srvID.peerID)
+            Thread.sleep(forTimeInterval: 0.1)
+            try check(cli.transferCountersSnapshot.deferredOutbound == 1, "Transfer T must be deferred under probe transaction")
+
+            // Gap A: Close old link A BEFORE server releases reverse confirm on P!
+            sessA.value?.close()
+            Thread.sleep(forTimeInterval: 0.2)
+            try check(cli.transferCountersSnapshot.deferredOutbound == 1, "Old-link EOF MUST NOT destroy deferred transfer while upgrade probe is live (F07 Gap A)")
+
+            // Now server releases matching reverse confirm on P -> P promotes & delivers T!
+            let sentConfirm = sessP.value != nil
+            let pClosedBefore = sessP.value?.isClosedFlag ?? true
+            let capturedID = sessP.value?.capturedUpgradeConfirm?.upgradeID?.uuidString ?? "nil"
+            sessP.value?.sendUpgradeConfirm(upgradeID: txID)
+            try check(gotDeferredOnPSem.wait(timeout: .now() + 4.0) == .success, "Deferred transfer must arrive over promoted probe P (F07 Gap A); sentConfirm=\(sentConfirm) pClosedBefore=\(pClosedBefore) pClosedAfter=\(sessP.value?.isClosedFlag ?? true) txID=\(txID) capturedID=\(capturedID) framesOnP=\(framesOnP.value) counters=\(cli.transferCountersSnapshot) states=\(cCol.states)")
+            try check(deferredTextBox.value == "survives-old-link-eof", "Deferred payload mismatch")
+            try check(cli.transferCountersSnapshot.deferredOutbound == 0, "Deferred queue must be empty after promotion")
+
+            // Gap B: Start a second probe P2 with wrong upgradeID while P is active -> reject drops P2 and drains deferred cleanly!
+            let portP2: UInt16 = 43984
+            let listenerP2 = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: portP2)!)
+            let sessP2 = LockedBox<RawV3TestPeerSession?>(nil)
+            let gotP2Sem = DispatchSemaphore(value: 0)
+            listenerP2.newConnectionHandler = { conn in
+                let s = RawV3TestPeerSession(conn: conn, queue: q, serverIdentity: srvID, serverKey: srvKey, pairingCode: code, holdUpgradeConfirm: true) { _, frame in
+                    if frame.type == .handshakeConfirm { gotP2Sem.signal() }
+                }
+                sessP2.value = s; s.start()
+            }
+            listenerP2.start(queue: q)
+            try waitListenerReady(listenerP2)
+            defer { listenerP2.cancel(); sessP2.value?.close() }
+
+            guard cli.startUpgradeProbeForTesting(targetPeerID: srvID.peerID, host: "127.0.0.1", port: portP2) != nil else {
+                throw TestFailure(message: "Failed to start probe P2")
+            }
+            try check(gotP2Sem.wait(timeout: .now() + 3.0) == .success, "Probe P2 confirm missing")
+            Thread.sleep(forTimeInterval: 0.1)
+            let gapBOffer = ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .text, sha256: PairingCrypto.sha256Hex(Data("gap-b".utf8)), totalBytes: 5, chunkCount: 1, isConcealed: false, mimeHint: "text/plain", summary: "gap-b")
+            cli.sendClipboard(offer: gapBOffer, source: .inline(Data("gap-b".utf8)), expectedPeerID: srvID.peerID)
+            Thread.sleep(forTimeInterval: 0.1)
+            // Send mismatched upgradeID -> probe P2 rejects & drains Gap B transfer onto healthy P!
+            sessP2.value?.sendUpgradeConfirm(upgradeID: UUID())
+            Thread.sleep(forTimeInterval: 0.3)
+            try check(cli.transferCountersSnapshot.deferredOutbound == 0, "Stale/mismatched probe rejection MUST drain deferred queue (F07 Gap B)")
+            try check(cli.activeConnectionSummary?.peerID == srvID.peerID, "Healthy active connection must stay alive after stale probe reject (F07 Gap B)")
+        }
+
+        // 21. N01 + N08: Legacy non-`pk-` authorization migration gate & zero-friction default upgrade!
+        run("21. N01 & N08 Legacy non-pk- migration policy (zero-friction default, lock on legacy revoked/strict allowlist)") {
+            let validPK = "pk-abcdef0123456789abcdef01"
+            let legacyUUID = "3F2504E0-4F89-11D3-9A0C-0305E82C3301"
+            try check(PairingCrypto.isCryptographicPeerID(validPK), "Valid pk-24hex must pass")
+            try check(!PairingCrypto.isCryptographicPeerID(legacyUUID), "Legacy UUID must fail")
+            try check(!PairingCrypto.isCryptographicPeerID("pk-ABCDEF0123456789abcdef01"), "Uppercase hex must fail")
+
+            // Default user upgrade (legacy trusted, NO legacy revoked, requireTrustedPeersOnly == false) -> UNLOCKED & silently pruned!
+            let defaultRes = LegacyIdentityMigration.evaluate(trustedPeerIDs: [legacyUUID, validPK], revokedPeerIDs: [], requireTrustedPeersOnly: false)
+            try check(defaultRes == .unlocked(prunedTrustedPeerIDs: [validPK]), "Normal default upgrade must stay zero-friction unlocked (N01)")
+
+            // Legacy revoked peer -> LOCKED!
+            let revokedRes = LegacyIdentityMigration.evaluate(trustedPeerIDs: [], revokedPeerIDs: [legacyUUID], requireTrustedPeersOnly: false)
+            try check(revokedRes == .locked(reason: .legacyRevokedPeers), "Legacy revoked ID must lock until resolved (N01)")
+
+            // Strict allowlist with legacy trusted peer -> LOCKED!
+            let strictRes = LegacyIdentityMigration.evaluate(trustedPeerIDs: [legacyUUID], revokedPeerIDs: [], requireTrustedPeersOnly: true)
+            try check(strictRes == .locked(reason: .legacyStrictAllowlist), "Strict allowlist with legacy ID must lock (N01)")
+
+            // Modern cryptographic revoked peer -> UNLOCKED (enforced normally by revokedPeerIDs!)
+            let modernRevRes = LegacyIdentityMigration.evaluate(trustedPeerIDs: [], revokedPeerIDs: [validPK], requireTrustedPeersOnly: false)
+            try check(modernRevRes == .unlocked(prunedTrustedPeerIDs: []), "Valid pk- revoked ID must not trigger migration lock")
+
+            // Live LinkManager enforcement: legacy revoked ID blocks connection even to a brand-new pk- peer with same pairing code!
+            let port: UInt16 = 43986
+            let (srvID, srvKey) = makeCryptoIdentity(name: "MigSrv")
+            let (cliID, cliKey) = makeCryptoIdentity(name: "MigCli")
+            let srv = LinkManager(localIdentity: srvID, config: LinkConfig(listenPort: port, pairingCode: "SAME-CODE", revokedPeerIDs: [legacyUUID]), deviceSigningKey: srvKey, enableBonjour: false)
+            let cli = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: port + 1, pairingCode: "SAME-CODE", manualPeerHost: "127.0.0.1", manualPeerPort: port), deviceSigningKey: cliKey, enableBonjour: false)
+            let sCol = SyncCollector(); let cCol = SyncCollector()
+            srv.delegate = sCol; cli.delegate = cCol
+            srv.start(); Thread.sleep(forTimeInterval: 0.2); cli.start()
+            defer { cli.stop(); srv.stop() }
+            try check(sCol.authFailSem.wait(timeout: .now() + 2.0) == .success, "Server with legacy revoked ID must lock and emit authFailed (N01)")
+            try check(cCol.connectedSem.wait(timeout: .now() + 0.8) == .timedOut, "Upgraded peer with preserved pairing code must NOT bypass legacy revocation (N01)")
+        }
+
+        // 22. N02 + N06 + N09 + F21: Consecutive copy, shared concealed epoch across MainActor, fake .png UTI, honest reject status
+        run("22. N02, N06, N09 & F21 Consecutive copy, shared concealed epoch, spoofed .png UTI & honest replay rejection") {
+            let tiffBytes = try makeSyntheticTIFF(width: 64, height: 48, noisy: false)
+
+            try MainActor.assumeIsolated {
+                // N02: Offline copy A -> connect B -> copy C during debounce -> C MUST deliver to B!
+                let sent = LockedBox<[OutboundClipboardPayload]>([])
+                let currentPeer = LockedBox<String?>(nil)
+                let pb = NSPasteboard.withUniqueName()
+                defer { pb.releaseGlobally() }
+
+                let policy = ConcealedPolicyState(enabled: true)
+                let engine = ClipboardEngine(localPeerID: "mac-local", settings: ClipboardSettings(), pasteboard: pb, concealedPolicy: policy)
+                engine.activeRemotePeerIDProvider = { currentPeer.value }
+                engine.onOutboundReady = { p, done in
+                    sent.mutate { $0.append(p) }
+                    done(.sentToWire)
+                }
+
+                pb.clearContents(); pb.setString("A-offline", forType: .string)
+                engine.triggerPollTickForTesting()
+                currentPeer.value = "mac-B"
+                pb.clearContents(); pb.setString("C-online", forType: .string)
+                try check(pumpMainRunLoop(until: { sent.value.count == 1 }, timeout: 0.7), "Event C copied during A's debounce MUST NOT be swallowed (N02)")
+                try check(sent.value[0].targetPeerID == "mac-B", "Event C must target mac-B")
+
+                // N06: Inbound concealed payload captured at old epoch MUST be dropped after OFF->ON toggle!
+                let oldEpoch = policy.captureIfAllowed()!
+                engine.settings.syncConcealedPasswords = false
+                engine.settings.syncConcealedPasswords = true
+                let secret = Data("stale-inbound-secret".utf8)
+                let secOffer = ClipOfferPayload(transferID: UUID(), originPeerID: "mac-B", kind: .text, sha256: PairingCrypto.sha256Hex(secret), totalBytes: UInt64(secret.count), chunkCount: 1, isConcealed: true, mimeHint: "text/plain", summary: "secret")
+                let leaseReleased = LockedBox(false)
+                let prevPB = pb.string(forType: .string)
+                engine.applyRemoteTransfer(offer: secOffer, hlc: HLCStamp(timestampMs: 9999999, counter: 5), payload: .inline(secret), capturedConcealedEpoch: oldEpoch) {
+                    leaseReleased.value = true
+                }
+                try check(leaseReleased.value, "Rejected stale concealed transfer must release lease (N06)")
+                try check(pb.string(forType: .string) == prevPB, "Stale inbound concealed payload must NOT overwrite pasteboard after OFF->ON toggle (N06)")
+
+                // N09: Fake `.png` UTI holding TIFF bytes must accurately emit `image/tiff` when transcode disabled!
+                engine.settings.transcodeLargeTiffToPNG = false
+                let beforeImgCount = sent.value.count
+                pb.clearContents()
+                let spoofItem = NSPasteboardItem()
+                spoofItem.setData(tiffBytes, forType: .png)
+                pb.writeObjects([spoofItem])
+                engine.triggerPollTickForTesting()
+                try check(pumpMainRunLoop(until: { sent.value.count > beforeImgCount }, timeout: 1.5), "Spoofed .png capture failed")
+                try check(sent.value.last?.offer.mimeHint == "image/tiff", "Actual TIFF bytes under .png UTI must NOT be mislabeled image/png (N09)")
+
+                // F21: Honest replay status when transport rejects!
+                let notices = LockedBox<[String]>([])
+                engine.onStatusNotice = { msg in notices.mutate { $0.append(msg) } }
+                engine.onOutboundReady = { _, done in done(.rejected("队列已满")) }
+                let txt = Data("honest-status".utf8)
+                let item = ClipboardHistoryItem(kind: .text, summary: "honest", byteCount: txt.count, fromRemote: false, storage: .inline(txt), sha256: PairingCrypto.sha256Hex(txt))
+                engine.replayHistoryItem(item)
+                try check(pumpMainRunLoop(until: { notices.value.contains { $0.contains("失败") && $0.contains("队列已满") } }, timeout: 1.0), "Replay rejection must display honest failure notice (F21)")
+                try check(!notices.value.contains { $0.contains("已重新复制并同步到对端") }, "Must NEVER claim synced on failure (F21)")
+            }
+        }
+
+        // 23. N07 + F16 + N10: Negative FileDropAck aborts outbound, oversized ACK dropped, bench CLI bounds check
+        run("23. N07, F16 & N10 Negative ACK aborts outbound, oversized ACK dropped & bench CLI args validated") {
+            let fm = FileManager.default
+            let tmp = fm.temporaryDirectory.appendingPathComponent("mla-t23-\(UUID().uuidString)", isDirectory: true)
+            defer { try? fm.removeItem(at: tmp) }
+            try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+            let code = "NACK-23"
+            let (srvID, srvKey) = makeCryptoIdentity(name: "NackSrv")
+            let (cliID, cliKey) = makeCryptoIdentity(name: "NackCli")
+            let q = DispatchQueue(label: "test.n07")
+            let port: UInt16 = 43988
+            let listener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: port)!)
+            let activeSess = LockedBox<RawV3TestPeerSession?>(nil)
+            listener.newConnectionHandler = { conn in
+                let s = RawV3TestPeerSession(conn: conn, queue: q, serverIdentity: srvID, serverKey: srvKey, pairingCode: code) { sess, frame in
+                    if frame.type == .ping {
+                        sess.sendEncrypted(type: .pong, payload: frame.payload)
+                    } else if frame.type == .fileDropOffer {
+                        if let off = try? JSONDecoder().decode(FileDropOfferPayload.self, from: frame.payload) {
+                            // First send an oversized invalid ACK (F16) -> must be ignored!
+                            let badAck = FileDropAckPayload(transferID: off.transferID, succeeded: false, errorMessage: String(repeating: "X", count: 700))
+                            if let badData = try? JSONEncoder().encode(badAck) {
+                                sess.sendEncrypted(type: .fileDropAck, payload: badData)
+                            }
+                            // Then send a valid negative ACK immediately (N07) -> must abort sender without duplicate failure callback!
+                            let nack = FileDropAckPayload(transferID: off.transferID, succeeded: false, errorMessage: "磁盘已满")
+                            if let nackData = try? JSONEncoder().encode(nack) {
+                                sess.sendEncrypted(type: .fileDropAck, payload: nackData)
+                            }
+                        }
+                    }
+                }
+                activeSess.value = s; s.start()
+            }
+            listener.start(queue: q)
+            defer { listener.cancel(); activeSess.value?.close() }
+
+            let cli = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: port + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: port), deviceSigningKey: cliKey, enableBonjour: false)
+            let cCol = SyncCollector()
+            cli.delegate = cCol
+            cli.start()
+            defer { cli.stop() }
+            try check(cCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Connect failed")
+
+            let bigURL = tmp.appendingPathComponent("nack.mlar")
+            try Data(repeating: 0xEF, count: 32 * 1024 * 1024).write(to: bigURL)
+            let offer = FileDropOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, sha256: "0000", totalBytes: UInt64(32 * 1024 * 1024), chunkCount: 64, topLevelNames: ["nack.mlar"])
+            let dupTermFired = LockedBox(false)
+            cli.sendFileDrop(
+                offer: offer,
+                source: .file(url: bigURL, byteCount: offer.totalBytes, cleanupAfterSend: true),
+                expectedPeerID: srvID.peerID,
+                onQueued: { _ in },
+                onAllChunksSent: nil,
+                onTransferTerminated: { ok in
+                    if !ok { dupTermFired.value = true }
+                }
+            )
+            try check(cCol.ackSem.wait(timeout: .now() + 4.0) == .success, "Valid negative ACK must be delivered")
+            try check(cCol.acks.count == 1 && cCol.acks[0].errorMessage == "磁盘已满", "Oversized ACK must be dropped (F16), got \(cCol.acks)")
+            Thread.sleep(forTimeInterval: 0.2)
+            try check(cli.transferCountersSnapshot.activeOutbound == 0, "Negative ACK must abort outbound fileDrop immediately (N07)")
+            try check(!dupTermFired.value, "Negative ACK abort must suppress duplicate generic termination callback (N07)")
+
+            // N10: Bounds check helper rejects unsafe benchmark CLI args without trapping!
+            try check(parseServerBenchArgs("0") == nil, "Server port 0 must fail")
+            try check(parseClientBenchArgs(portStr: "65535", sizeStr: "10") == nil, "Client port 65535 must fail before port+1 overflow (N10)")
+            try check(parseClientBenchArgs(portStr: "53989", sizeStr: "-5") == nil, "Negative sizeMB must fail before 0..<sizeMB trap (N10)")
+            try check(parseClientBenchArgs(portStr: "53989", sizeStr: "0") == nil, "Zero sizeMB must fail (N10)")
+            try check(parseClientBenchArgs(portStr: "53989", sizeStr: "16") != nil, "Valid bench args must pass")
         }
 
         print("\n=== MacLinkSelftest Summary: \(passed) PASSED, \(failed) FAILED ===")

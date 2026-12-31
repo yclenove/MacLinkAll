@@ -1,6 +1,7 @@
-# MacLinkProtocol v2 Specification
+# MacLinkProtocol v3 Specification
 
-> Status: v2.0 (Phase 1 streaming + rich text + mandatory encrypted `handshakeConfirm` + Phase 2 control slot reserved)  
+> Status: v3.0 (Mandatory Ed25519 device identity + deterministic transaction-bound upgrade confirmation + Phase 1 streaming + rich text + Phase 2 control slot reserved)
+> Minimum compatible protocol version: `3` (v1/v2 development peers are rejected cleanly during handshake)
 > Transport: TCP over `Network.framework` (`bridge*` > wired Ethernet > Wi-Fi > virtual LAN)  
 > Language-agnostic: Designed so macOS (Swift) and optional future companions (Rust/Go/C#) interoperate cleanly without FFI coupling.
 
@@ -19,23 +20,27 @@ Every message over a TCP stream is a length-prefixed frame:
 
 ## 2. Handshake & Mutual Authentication
 
-1. Both sides hold a user-configured **Pairing Code** (`pairingCode: UTF-8 string`, stored in macOS Keychain).
-   - Derive `pairingKey = SHA256("MacLinkAll-v1-Pairing:" || pairingCode)`.
+1. Both sides hold a user-configured **Pairing Code** (`pairingCode: UTF-8 string`, stored in macOS Keychain; exact UTF-8 byte equality governs credential updates) and a persistent Keychain-backed **Ed25519 Device Signing Key**.
+   - Device identity fingerprint: `peerID = "pk-" || lowercaseHex(SHA256(identityPublicKey)).prefix(24)`.
+   - Derive `pairingKey = SHA256("MacLinkAll-v3-Pairing:" || pairingCode)`.
+   - If the Ed25519 signing key cannot be read from or persisted to Keychain, networking stays locked (no ephemeral identity fallback).
 2. **Client -> Server `handshakeInit` (`0x01`, cleartext)**:
-   - `protocolVersion` (`UInt16 = 2`, strictly checked by both peers)
-   - `peerID`, `deviceName`, `osVersion`
+   - `protocolVersion` (`UInt16 = 3`, strictly checked by both peers)
+   - `peerID`, `deviceName`, `osVersion`, `identityPublicKey` (32-byte Ed25519 public key, mandatory)
    - `ephemeralPublicKey` (32-byte X25519 public key) + `clientNonce` (16 random bytes)
    - `authTag = HMAC-SHA256(key: pairingKey, data: "C2S:" || ephemeralPublicKey || clientNonce || peerID)`
+   - `identitySignature = Ed25519Sign(clientSigningKey, "C2S:" || ephemeralPublicKey || clientNonce || peerID)` (mandatory)
 3. **Server -> Client `handshakeAccept` (`0x02`, cleartext)**:
-   - Verifies `protocolVersion` and client `authTag`; closes connection immediately on mismatch.
+   - Verifies `protocolVersion == 3`, client `authTag`, `peerID` fingerprint binding, and Ed25519 `identitySignature`; closes connection immediately on mismatch.
    - Generates server ephemeral X25519 key pair + `serverNonce` (16 bytes).
    - Computes `sharedSecret = X25519(serverPriv, clientPub)` and derives directional 256-bit keys via `HKDF-SHA256(ikm: sharedSecret, salt: pairingKey || clientNonce || serverNonce)`:
-     - `c2sKey` (`info: "MacLinkAll-v1-C2S"`)
-     - `s2cKey` (`info: "MacLinkAll-v1-S2C"`)
-   - Sends `serverEphemeralPublicKey`, `serverNonce`, server metadata, and `serverAuthTag = HMAC-SHA256(key: pairingKey, data: "S2C:" || serverPub || serverNonce || clientNonce || serverPeerID)`.
+     - `c2sKey` (`info: "MacLinkAll-v3-C2S"`)
+     - `s2cKey` (`info: "MacLinkAll-v3-S2C"`)
+   - Sends `serverEphemeralPublicKey`, `serverNonce`, server metadata (including `identityPublicKey`), `serverAuthTag = HMAC-SHA256(key: pairingKey, data: "S2C:" || serverPub || serverNonce || clientNonce || serverPeerID)`, and mandatory Ed25519 `identitySignature`.
 4. **Client -> Server `handshakeConfirm` (`0x03`, FIRST encrypted frame)**:
-   - Client verifies `serverAuthTag`, derives `(c2sKey, s2cKey)`, and sends encrypted `handshakeConfirm`.
+   - Client verifies `protocolVersion == 3`, `serverAuthTag`, server `peerID` fingerprint binding, and server Ed25519 `identitySignature`, derives `(c2sKey, s2cKey)`, and sends encrypted `handshakeConfirm` (`peerID`, `protocolVersion = 3`, optional `isUpgradeProbe`, optional `upgradeID`).
    - Server promotes connection to `.connected` ONLY after decrypting and authenticating `handshakeConfirm`.
+   - For deterministic single-initiator make-before-break upgrades (`localPeerID < remotePeerID`), the server echoes an encrypted reverse `handshakeConfirm` carrying `isUpgradeProbe: true` and the exact `upgradeID`. Business or ping frames are NOT accepted as implicit upgrade confirmation.
 
 ## 3. Encrypted Application Frames
 

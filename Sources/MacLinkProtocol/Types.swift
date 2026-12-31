@@ -5,7 +5,7 @@
 import Foundation
 
 public enum MacLinkConstants {
-    public static let protocolVersion: UInt16 = 2
+    public static let protocolVersion: UInt16 = 3
     public static let frameMagic: [UInt8] = [0x4D, 0x4C, 0x41, 0x31] // "MLA1"
     public static let archiveMagic: [UInt8] = [0x4D, 0x4C, 0x41, 0x52, 0x31] // "MLAR1"
     public static let richTextMagic: [UInt8] = [0x4D, 0x4C, 0x52, 0x54, 0x31] // "MLRT1"
@@ -31,6 +31,8 @@ public enum MacLinkConstants {
     public static let maxControlQueueCount: Int = 256
     public static let maxControlQueueBytes: Int = 4 * 1024 * 1024 // 4 MiB
     public static let maxAckPayloadBytes: Int = 16 * 1024 // 16 KiB cap for FileDropAck control frames (F16)
+    public static let maxAckErrorLength: Int = 512
+    public static let maxAckSavedPathLength: Int = 2048
     public static let outboundStallTimeoutSeconds: TimeInterval = 30.0
     public static let largeLaneMaxStarvationSeconds: TimeInterval = 10.0 // F09: prevent receiver 45s timeout during heavy small-clip traffic
     public static let smallFramesPerFairLargeChunk: Int = 3
@@ -236,6 +238,13 @@ public enum ClipboardKind: String, Codable, Sendable {
     case files
 }
 
+/// F21: Honest outbound delivery stage reported by the network transport layer.
+public enum ClipboardSendResult: Equatable, Sendable {
+    case acceptedForSend
+    case sentToWire
+    case rejected(String)
+}
+
 /// Transfer payload source: keeps large archives strictly disk-backed (zero whole-archive RAM copies).
 public enum TransferSource: Sendable {
     case inline(Data)
@@ -288,16 +297,70 @@ public struct WireFrame: Sendable {
     }
 }
 
+/// N06: Shared thread-safe monotonic epoch gate for concealed password clipboard policy.
+/// Ensures any in-flight inbound or outbound concealed payload captured before a disable->enable toggle
+/// is deterministically rejected across network queues, worker queues, and MainActor hops.
+public final class ConcealedPolicyState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var enabled: Bool
+    private var epoch: UInt64 = 0
+
+    public init(enabled: Bool = true) {
+        self.enabled = enabled
+    }
+
+    public var isEnabled: Bool {
+        lock.withLock { enabled }
+    }
+
+    public var currentEpoch: UInt64 {
+        lock.withLock { epoch }
+    }
+
+    /// Transitions policy state; disabling ALWAYS increments epoch so older captures cannot resurrect after re-enable.
+    @discardableResult
+    public func setEnabled(_ newValue: Bool) -> UInt64 {
+        lock.withLock {
+            if enabled && !newValue {
+                epoch &+= 1
+            }
+            enabled = newValue
+            return epoch
+        }
+    }
+
+    public func captureIfAllowed() -> UInt64? {
+        lock.withLock {
+            guard enabled else { return nil }
+            return epoch
+        }
+    }
+
+    public func isAllowed(capturedEpoch: UInt64) -> Bool {
+        lock.withLock {
+            enabled && epoch == capturedEpoch
+        }
+    }
+}
+
 public struct HandshakeConfirmPayload: Codable, Sendable {
     public let peerID: String
     public let protocolVersion: UInt16
-    /// Optional upgrade-probe handshake coordination flag (S1-05): nil/false for initial connections, true for make-before-break probes.
+    /// Upgrade-probe handshake coordination flag: nil/false for initial connections, true for make-before-break probes.
     public let isUpgradeProbe: Bool?
+    /// F07: Unique transaction identifier tying a probe's reverse confirm strictly to the initiating upgrade transaction.
+    public let upgradeID: UUID?
 
-    public init(peerID: String, protocolVersion: UInt16 = MacLinkConstants.protocolVersion, isUpgradeProbe: Bool? = nil) {
+    public init(
+        peerID: String,
+        protocolVersion: UInt16 = MacLinkConstants.protocolVersion,
+        isUpgradeProbe: Bool? = nil,
+        upgradeID: UUID? = nil
+    ) {
         self.peerID = peerID
         self.protocolVersion = protocolVersion
         self.isUpgradeProbe = isUpgradeProbe
+        self.upgradeID = upgradeID
     }
 }
 

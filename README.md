@@ -4,7 +4,7 @@
 
 **MacLinkAll** is an ultra-lightweight, 100% native Swift macOS menu bar utility built for multi-Mac desks. It unifies three daily pain points into a single native `.app` (~5 MB, zero Electron/JVM/WebView):
 
-1. **Smart Link Selection (`MacLinkNetwork`)**: Discovers peers automatically (Bonjour + optional manual static peer IP), scores active interfaces in strict priority (**Thunderbolt/USB4 `bridge*` > Wired Ethernet > Wi-Fi > Virtual LAN**), supports one-click interface pinning (e.g. lock `bridge0`), and encrypts all traffic end-to-end with **X25519 Ephemeral ECDH + HKDF-SHA256 + AES-256-GCM** mutually authenticated by a shared pairing code.
+1. **Smart Link Selection (`MacLinkNetwork`)**: Discovers peers automatically (Bonjour + optional manual static peer IP), scores active interfaces in strict priority (**Thunderbolt/USB4 `bridge*` > Wired Ethernet > Wi-Fi > Virtual LAN**), supports one-click interface pinning (e.g. lock `bridge0`), and encrypts all traffic end-to-end with **X25519 Ephemeral ECDH + HKDF-SHA256 + AES-256-GCM** mutually authenticated by a shared pairing code and mandatory Keychain-backed **Ed25519 device identity keys**.
 2. **Universal Control Continuity Keeper (`MacLinkContinuity`)**:
    - **BLE Keepalive**: Sends lightweight periodic CoreBluetooth advertisements (default every 8s) to prevent Universal Control's notorious 45-second `BLE NearbyInfo lost` disconnect.
    - **Universal Clipboard Decoupling**: Detects `com.apple.coreservices.useractivityd`'s `ClipboardSharingEnabled` state (including `root:wheel` plist ownership checks) and lets you disable Apple's slow/buggy Universal Clipboard while keeping Universal Control keyboard & mouse intact.
@@ -46,7 +46,7 @@ swift test
 
 ## Protocol Specification
 
-The wire protocol (`MacLinkProtocol v2`) is documented in [docs/PROTOCOL.md](./docs/PROTOCOL.md) and is intentionally language-agnostic, enabling future lightweight companion clients on Windows or Linux without adding cross-language FFI overhead to macOS.
+The wire protocol (`MacLinkProtocol v3`) is documented in [docs/PROTOCOL.md](./docs/PROTOCOL.md) and is intentionally language-agnostic, enabling future lightweight companion clients on Windows or Linux without adding cross-language FFI overhead to macOS. Protocol v3 requires `MacLinkAll v0.1.6+` on both Macs (v1/v2 development builds are rejected cleanly during handshake).
 
 ## License & Trademark
 
