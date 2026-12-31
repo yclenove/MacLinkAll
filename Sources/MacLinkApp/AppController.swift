@@ -62,6 +62,35 @@ final class AppController: ObservableObject {
     private let hotkeyManager = GlobalHotkeyManager()
     private var lifecycleCoordinator: SystemLifecycleCoordinator?
     private let fileWorkQueue = DispatchQueue(label: "com.maclinkall.filedrop", qos: .userInitiated)
+    /// J01 v0.1.11: Thread-safe live authorization snapshot read directly on `fileWorkQueue` right before unpack/ACK!
+    private final class AuthPolicySnapshot: @unchecked Sendable {
+        private let lock = NSLock()
+        private var locked: Bool = false
+        private var strictAllowlist: Bool = false
+        private var trusted: Set<String> = []
+        private var revoked: Set<String> = []
+
+        func update(from settings: AppSettings) {
+            let isLocked = settings.settingsCorruptionLocked
+                || settings.link.legacyIdentityMigrationRequired
+                || settings.hasLegacyRevokedPeers
+            lock.withLock {
+                self.locked = isLocked
+                self.strictAllowlist = settings.link.requireTrustedPeersOnly
+                self.trusted = settings.link.trustedPeerIDs
+                self.revoked = settings.link.revokedPeerIDs
+            }
+        }
+
+        func isAuthorized(_ peerID: String) -> Bool {
+            lock.withLock {
+                guard !locked, !peerID.isEmpty, !revoked.contains(peerID) else { return false }
+                if strictAllowlist && !trusted.contains(peerID) { return false }
+                return true
+            }
+        }
+    }
+    private let authPolicySnapshot = AuthPolicySnapshot()
     private var activeDropIDs: Set<UUID> = []
     private var pendingDropTimers: [UUID: Task<Void, Never>] = [:]
     private var persistentAlertsByCategory: [PersistentAlertCategory: String] = [:]
@@ -116,7 +145,7 @@ final class AppController: ObservableObject {
         self.draftPairingCode = loaded.link.pairingCode
         self.draftManualPeerHost = loaded.link.manualPeerHost
 
-        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.10"
+        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.11"
         self.appVersionLabel = "v\(shortVer)"
 
         let identity = PeerIdentity(
@@ -144,6 +173,7 @@ final class AppController: ObservableObject {
             persistentAlertsByCategory[.keychain] = alert
         }
         syncDisplayedPersistentAlert()
+        authPolicySnapshot.update(from: loaded)
 
         wireCallbacks()
         refreshSystemStateAsync()
@@ -201,15 +231,32 @@ final class AppController: ObservableObject {
         // S0-03 + F14 + N01: apply clipboard & policy immediately; re-evaluate migration status when strict allowlist toggles
         settings.link.trustedPeerIDs = Set(settings.trustedPeers.keys).subtracting(settings.link.revokedPeerIDs)
         reEvaluateLegacyMigrationLockIfNeeded()
+        authPolicySnapshot.update(from: settings)
         clipboardEngine.settings = settings.clipboard
         linkManager.setConcealedSyncEnabled(settings.clipboard.syncConcealedPasswords)
         linkManager.updateConfig(settings.link)
         applyBLEConfig()
         applyHotkeyConfig()
         broadcastLocalStatus()
-        if !settings.saveNonSecretSettings() {
+        if !settings.settingsCorruptionLocked && !settings.saveNonSecretSettings() {
             setPersistentAlert("设置持久化失败（UserDefaults 写入未确认），请检查磁盘空间与权限", category: .general)
         }
+    }
+
+    /// N01 v0.1.11 fix: Route strict-allowlist toggle through atomic candidate commit so unlocking `.legacyStrictAllowlist`
+    /// never takes effect before UserDefaults persistence succeeds!
+    func setRequireTrustedPeersOnly(_ enabled: Bool) {
+        var candidate = settings
+        candidate.link.requireTrustedPeersOnly = enabled
+        candidate.link.trustedPeerIDs = Set(candidate.trustedPeers.keys).subtracting(candidate.link.revokedPeerIDs)
+        reEvaluateLegacyMigrationLock(on: &candidate)
+        guard candidate.saveNonSecretSettings() else {
+            setPersistentAlert("严格白名单配置持久化失败，原设置与迁移锁保持不变，请检查磁盘空间与权限", category: .keychain)
+            return
+        }
+        settings = candidate
+        authPolicySnapshot.update(from: settings)
+        linkManager.updateConfig(settings.link)
     }
 
     private func generateDifferentRandomPairingCode() -> String {
@@ -242,16 +289,19 @@ final class AppController: ObservableObject {
         draftPairingCode = trimmed
         settings.link.trustedPeerIDs = Set(settings.trustedPeers.keys).subtracting(settings.link.revokedPeerIDs)
         reEvaluateLegacyMigrationLockIfNeeded()
-        let savedDefaults = settings.saveNonSecretSettings()
+        authPolicySnapshot.update(from: settings)
+        let savedDefaults = settings.settingsCorruptionLocked ? false : settings.saveNonSecretSettings()
         clipboardEngine.settings = settings.clipboard
         linkManager.setConcealedSyncEnabled(settings.clipboard.syncConcealedPasswords)
         linkManager.updateConfig(settings.link)
-        if !savedDefaults {
+        if settings.settingsCorruptionLocked {
+            setPersistentAlert("原有设备授权配置损坏，已保留原记录并保持锁定，请使用下方迁移按钮轮换并重置授权", category: .keychain)
+        } else if !savedDefaults {
             setPersistentAlert("配对码已写入钥匙串，但非秘密配置持久化失败，请检查磁盘空间与权限后重试", category: .keychain)
         } else if !identityPersistenceLocked {
             dismissPersistentAlert(matching: .keychain)
         }
-        if settings.link.legacyIdentityMigrationRequired || settings.hasLegacyRevokedPeers {
+        if settings.settingsCorruptionLocked || settings.link.legacyIdentityMigrationRequired || settings.hasLegacyRevokedPeers {
             showToast("配对码已安全存入钥匙串；旧版迁移锁仍生效，请使用下方迁移按钮解除")
         } else if identityPersistenceLocked {
             showToast("配对码已安全存入钥匙串；请先解锁设备身份钥匙串恢复网络")
@@ -271,28 +321,37 @@ final class AppController: ObservableObject {
         }
         pairingCodeReloadNeeded = false
         draftPairingCode = code
+        let wasCorrupted = settings.settingsCorruptionLocked
         var candidate = settings
         candidate.link.pairingCode = code
         let hadLegacyRevoked = candidate.hasLegacyRevokedPeers
-        if hadLegacyRevoked {
+        if wasCorrupted {
+            candidate.settingsCorruptionLocked = false
+            candidate.link.requireTrustedPeersOnly = false
+            candidate.trustedPeers.removeAll()
+            candidate.link.trustedPeerIDs.removeAll()
+            candidate.link.revokedPeerIDs.removeAll()
+        } else if hadLegacyRevoked {
             candidate.link.revokedPeerIDs = candidate.link.revokedPeerIDs.filter { PairingCrypto.isCryptographicPeerID($0) }
         }
         reEvaluateLegacyMigrationLock(on: &candidate)
-        if candidate.saveNonSecretSettings() {
+        if candidate.saveNonSecretSettings(allowOverwriteCorrupted: wasCorrupted) {
             settings = candidate
+            authPolicySnapshot.update(from: settings)
             linkManager.updateConfig(settings.link)
             copyPairingCodeToClipboard()
             if !identityPersistenceLocked {
                 dismissPersistentAlert(matching: .keychain)
             }
         } else {
-            // Keychain already holds `code`, keep legacy revocations locked in memory until persistence recovers!
+            // Keychain already holds `code`, keep legacy revocations / corruption locked in memory until persistence recovers!
             settings.link.pairingCode = code
             reEvaluateLegacyMigrationLockIfNeeded()
+            authPolicySnapshot.update(from: settings)
             linkManager.updateConfig(settings.link)
             copyPairingCodeToClipboard()
             setPersistentAlert(
-                hadLegacyRevoked
+                (hadLegacyRevoked || wasCorrupted)
                     ? "新配对码已写入钥匙串，但配置持久化失败，旧版吊销锁定保持开启，请检查磁盘权限后重试"
                     : "新配对码已写入钥匙串，但配置持久化失败，请检查磁盘空间与权限",
                 category: .keychain
@@ -301,7 +360,7 @@ final class AppController: ObservableObject {
     }
 
     /// N01: One-click resolution for legacy migration banner — rotates to a fresh random code first, then clears non-`pk-`
-    /// entries ONLY after BOTH Keychain and UserDefaults persistence succeed!
+    /// entries (or resets corrupted auth state) ONLY after BOTH Keychain and UserDefaults persistence succeed!
     func completeLegacyMigrationByRotatingCode() {
         let code = generateDifferentRandomPairingCode()
         let status = KeychainHelper.savePairingCode(code)
@@ -311,20 +370,31 @@ final class AppController: ObservableObject {
         }
         pairingCodeReloadNeeded = false
         draftPairingCode = code
+        let wasCorrupted = settings.settingsCorruptionLocked
         var candidate = settings
         candidate.link.pairingCode = code
-        candidate.link.revokedPeerIDs = candidate.link.revokedPeerIDs.filter { PairingCrypto.isCryptographicPeerID($0) }
-        candidate.trustedPeers = candidate.trustedPeers.filter { PairingCrypto.isCryptographicPeerID($0.key) }
-        candidate.link.trustedPeerIDs = Set(candidate.trustedPeers.keys).subtracting(candidate.link.revokedPeerIDs)
+        if wasCorrupted {
+            candidate.settingsCorruptionLocked = false
+            candidate.link.requireTrustedPeersOnly = false
+            candidate.trustedPeers.removeAll()
+            candidate.link.trustedPeerIDs.removeAll()
+            candidate.link.revokedPeerIDs.removeAll()
+        } else {
+            candidate.link.revokedPeerIDs = candidate.link.revokedPeerIDs.filter { PairingCrypto.isCryptographicPeerID($0) }
+            candidate.trustedPeers = candidate.trustedPeers.filter { PairingCrypto.isCryptographicPeerID($0.key) }
+            candidate.link.trustedPeerIDs = Set(candidate.trustedPeers.keys).subtracting(candidate.link.revokedPeerIDs)
+        }
         reEvaluateLegacyMigrationLock(on: &candidate)
-        guard candidate.saveNonSecretSettings() else {
+        guard candidate.saveNonSecretSettings(allowOverwriteCorrupted: wasCorrupted) else {
             settings.link.pairingCode = code
             reEvaluateLegacyMigrationLockIfNeeded()
+            authPolicySnapshot.update(from: settings)
             linkManager.updateConfig(settings.link)
-            setPersistentAlert("新配对码已写入钥匙串，但配置持久化失败，旧版迁移锁定保持开启，请检查磁盘权限后重试", category: .keychain)
+            setPersistentAlert("新配对码已写入钥匙串，但配置持久化失败，旧版吊销锁定保持开启，请检查磁盘权限后重试", category: .keychain)
             return
         }
         settings = candidate
+        authPolicySnapshot.update(from: settings)
         linkManager.updateConfig(settings.link)
         copyPairingCodeToClipboard()
         if !identityPersistenceLocked {
@@ -345,33 +415,44 @@ final class AppController: ObservableObject {
             return
         }
         settings = candidate
+        authPolicySnapshot.update(from: settings)
         linkManager.updateConfig(settings.link)
         showToast("已切换为默认配对模式并解除迁移锁定")
     }
 
-    /// N01: Explicit user confirmation to dismiss legacy non-fingerprint migration lock without rotating pairing code.
+    /// N01: Explicit user confirmation to dismiss legacy non-fingerprint migration lock (or reset corrupted config) without rotating pairing code.
     func acknowledgeAndClearLegacyMigration(forLegacyRevoked: Bool? = nil) {
+        let wasCorrupted = settings.settingsCorruptionLocked
         var candidate = settings
-        let targetLegacyRevoked = forLegacyRevoked ?? (candidate.hasLegacyRevokedPeers || candidate.legacyMigrationReason == .legacyRevokedPeers)
-        if targetLegacyRevoked {
-            candidate.link.revokedPeerIDs = candidate.link.revokedPeerIDs.filter { PairingCrypto.isCryptographicPeerID($0) }
+        if wasCorrupted {
+            candidate.settingsCorruptionLocked = false
+            candidate.link.requireTrustedPeersOnly = false
+            candidate.trustedPeers.removeAll()
+            candidate.link.trustedPeerIDs.removeAll()
+            candidate.link.revokedPeerIDs.removeAll()
         } else {
-            candidate.trustedPeers = candidate.trustedPeers.filter { PairingCrypto.isCryptographicPeerID($0.key) }
-            candidate.link.trustedPeerIDs = Set(candidate.trustedPeers.keys).subtracting(candidate.link.revokedPeerIDs)
+            let targetLegacyRevoked = forLegacyRevoked ?? (candidate.hasLegacyRevokedPeers || candidate.legacyMigrationReason == .legacyRevokedPeers)
+            if targetLegacyRevoked {
+                candidate.link.revokedPeerIDs = candidate.link.revokedPeerIDs.filter { PairingCrypto.isCryptographicPeerID($0) }
+            } else {
+                candidate.trustedPeers = candidate.trustedPeers.filter { PairingCrypto.isCryptographicPeerID($0.key) }
+                candidate.link.trustedPeerIDs = Set(candidate.trustedPeers.keys).subtracting(candidate.link.revokedPeerIDs)
+            }
         }
         reEvaluateLegacyMigrationLock(on: &candidate)
-        guard candidate.saveNonSecretSettings() else {
+        guard candidate.saveNonSecretSettings(allowOverwriteCorrupted: wasCorrupted) else {
             setPersistentAlert("配置持久化失败，旧版迁移锁定保持开启，请检查磁盘空间与权限", category: .keychain)
             return
         }
         settings = candidate
+        authPolicySnapshot.update(from: settings)
         linkManager.updateConfig(settings.link)
         if settings.link.legacyIdentityMigrationRequired {
             showToast("已处理当前迁移项；尚有其他旧版迁移锁需继续确认")
         } else if settings.link.requireTrustedPeersOnly && settings.trustedPeers.isEmpty {
             showToast("已清空旧白名单；因仍开启严格白名单，需关闭该开关完成新设备配对")
         } else {
-            showToast("已解除旧版迁移锁定")
+            showToast(wasCorrupted ? "已重置授权配置并解除锁定" : "已解除旧版迁移锁定")
         }
     }
 
@@ -422,11 +503,14 @@ final class AppController: ObservableObject {
         }
 
         reEvaluateLegacyMigrationLockIfNeeded()
-        let savedDefaults = settings.saveNonSecretSettings()
+        authPolicySnapshot.update(from: settings)
+        let savedDefaults = settings.settingsCorruptionLocked ? false : settings.saveNonSecretSettings()
         linkManager.updateConfig(settings.link)
 
         let pairingReady = !pairingCodeReloadNeeded && PairingCrypto.isValidPairingCode(settings.link.pairingCode)
-        if !savedDefaults {
+        if settings.settingsCorruptionLocked {
+            setPersistentAlert("原有设备授权配置损坏，已保留原记录并保持锁定，请使用下方迁移按钮轮换并重置授权", category: .keychain)
+        } else if !savedDefaults {
             setPersistentAlert("设备身份已恢复，但配置持久化失败，请检查磁盘空间与权限", category: .keychain)
         } else if !identityPersistenceLocked && pairingReady {
             dismissPersistentAlert(matching: .keychain)
@@ -451,6 +535,7 @@ final class AppController: ObservableObject {
         settings.link.trustedPeerIDs = Set(settings.trustedPeers.keys)
         settings.link.revokedPeerIDs.insert(peerID)
         reEvaluateLegacyMigrationLockIfNeeded()
+        authPolicySnapshot.update(from: settings)
         let savedDefaults = settings.saveNonSecretSettings()
         linkManager.updateConfig(settings.link)
         if !savedDefaults {
@@ -476,6 +561,7 @@ final class AppController: ObservableObject {
         settings.trustedPeers.removeAll()
         settings.link.trustedPeerIDs.removeAll()
         reEvaluateLegacyMigrationLockIfNeeded()
+        authPolicySnapshot.update(from: settings)
         // Persist & enforce revocations immediately even if Keychain rotation below fails!
         let revokedPersisted = settings.saveNonSecretSettings()
         linkManager.updateConfig(settings.link)
@@ -485,13 +571,19 @@ final class AppController: ObservableObject {
         if status == errSecSuccess {
             pairingCodeReloadNeeded = false
             draftPairingCode = newCode
+            let wasCorrupted = settings.settingsCorruptionLocked
             var candidate = settings
             candidate.link.pairingCode = newCode
+            if wasCorrupted {
+                candidate.settingsCorruptionLocked = false
+                candidate.link.requireTrustedPeersOnly = false
+            }
             // Rotating code resolves any legacy non-`pk-` migration lock cleanly while keeping cryptographic revocations
             candidate.link.revokedPeerIDs = candidate.link.revokedPeerIDs.filter { PairingCrypto.isCryptographicPeerID($0) }
             reEvaluateLegacyMigrationLock(on: &candidate)
-            if candidate.saveNonSecretSettings() {
+            if candidate.saveNonSecretSettings(allowOverwriteCorrupted: wasCorrupted) {
                 settings = candidate
+                authPolicySnapshot.update(from: settings)
                 linkManager.updateConfig(settings.link)
                 if !identityPersistenceLocked {
                     dismissPersistentAlert(matching: .keychain)
@@ -500,6 +592,7 @@ final class AppController: ObservableObject {
             } else {
                 settings.link.pairingCode = newCode
                 reEvaluateLegacyMigrationLockIfNeeded()
+                authPolicySnapshot.update(from: settings)
                 linkManager.updateConfig(settings.link)
                 setPersistentAlert("已撤销全部设备并写入新配对码，但配置持久化失败，旧版吊销锁定保持开启，请检查磁盘权限后重试", category: .keychain)
             }
@@ -510,8 +603,9 @@ final class AppController: ObservableObject {
     }
 
     func clearRevokedPeers() {
-        // N01 fix: Directly guard against actual legacy non-`pk-` revocations rather than only cached UI reason!
-        guard !settings.hasLegacyRevokedPeers
+        // N01 fix: Directly guard against actual legacy non-`pk-` revocations or corrupted config lock!
+        guard !settings.settingsCorruptionLocked
+                && !settings.hasLegacyRevokedPeers
                 && !(settings.link.legacyIdentityMigrationRequired && settings.legacyMigrationReason == .legacyRevokedPeers) else {
             showToast("请通过上方旧版吊销迁移按钮完成轮换或确认")
             return
@@ -524,6 +618,7 @@ final class AppController: ObservableObject {
             return
         }
         settings = candidate
+        authPolicySnapshot.update(from: settings)
         linkManager.updateConfig(settings.link)
         showToast("已清空设备吊销名单，允许重新配对")
     }
@@ -768,6 +863,11 @@ final class AppController: ObservableObject {
     }
 
     private func reEvaluateLegacyMigrationLock(on target: inout AppSettings) {
+        if target.settingsCorruptionLocked {
+            target.link.legacyIdentityMigrationRequired = true
+            target.legacyMigrationReason = .legacyRevokedPeers
+            return
+        }
         let allTrustedIDs = Set(target.trustedPeers.keys).union(target.link.trustedPeerIDs)
         switch LegacyIdentityMigration.evaluate(
             trustedPeerIDs: allTrustedIDs,
@@ -842,6 +942,9 @@ final class AppController: ObservableObject {
         clipboardEngine.activeRemotePeerIDProvider = { [weak self] in
             self?.linkManager.activeConnectionSummary?.peerID
         }
+        clipboardEngine.isPeerAuthorizedProvider = { [weak self] peerID in
+            self?.authPolicySnapshot.isAuthorized(peerID) ?? false
+        }
     }
 
     private func applyBLEConfig() {
@@ -888,7 +991,7 @@ final class AppController: ObservableObject {
                 try? FileManager.default.removeItem(at: drop.archiveURL)
                 readyFileLease?.release()
             }
-            guard let self else { return }
+            guard let self, self.authPolicySnapshot.isAuthorized(authedSenderPeerID) else { return }
 
             let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
             let formatter = DateFormatter()
@@ -907,6 +1010,7 @@ final class AppController: ObservableObject {
                     to: destDir,
                     maxPayloadBytes: maxPayloadBytes
                 )
+                guard self.authPolicySnapshot.isAuthorized(authedSenderPeerID) else { return }
                 let savedPath = unpacked.topLevelItems.count == 1 ? unpacked.topLevelItems[0].path : unpacked.publishedDirectory.path
                 let publishedFolderName = unpacked.publishedDirectory.lastPathComponent
                 self.linkManager.sendFileDropAck(
@@ -940,7 +1044,9 @@ extension AppController: LinkManagerDelegate {
             guard let self else { return }
             if case .connected(let peerID, let peerName, _, _, _) = state {
                 // N08 fix: Ignore stale queued `.connected` notifications for revoked, migration-locked, or superseded peers!
-                guard !self.settings.link.legacyIdentityMigrationRequired,
+                guard !self.settings.settingsCorruptionLocked,
+                      !self.settings.link.legacyIdentityMigrationRequired,
+                      !self.settings.hasLegacyRevokedPeers,
                       !self.settings.link.revokedPeerIDs.contains(peerID),
                       self.linkManager.activeConnectionSummary?.peerID == peerID,
                       (!self.settings.link.requireTrustedPeersOnly || self.settings.link.trustedPeerIDs.contains(peerID)) else {
@@ -951,6 +1057,7 @@ extension AppController: LinkManagerDelegate {
                 if self.settings.trustedPeers[peerID] != peerName || !self.settings.link.trustedPeerIDs.contains(peerID) {
                     self.settings.trustedPeers[peerID] = peerName
                     self.settings.link.trustedPeerIDs.insert(peerID)
+                    self.authPolicySnapshot.update(from: self.settings)
                     _ = self.settings.saveNonSecretSettings()
                     // F14 fix: sync hot policy to LinkManager immediately (zero connection teardown!)
                     self.linkManager.updateConfig(self.settings.link)
@@ -980,7 +1087,8 @@ extension AppController: LinkManagerDelegate {
                 return
             }
             // J01 defense-in-depth: Reject queued inbound clipboard deliveries if sender was revoked or migration-locked!
-            guard !self.settings.link.legacyIdentityMigrationRequired,
+            guard !self.settings.settingsCorruptionLocked,
+                  !self.settings.link.legacyIdentityMigrationRequired,
                   !self.settings.hasLegacyRevokedPeers,
                   !self.settings.link.revokedPeerIDs.contains(authedPeerID),
                   (!self.settings.link.requireTrustedPeersOnly || self.settings.link.trustedPeerIDs.contains(authedPeerID)) else {
@@ -991,12 +1099,14 @@ extension AppController: LinkManagerDelegate {
                 fileLease?.release()
                 return
             }
-            // F06 + F12 + N06 fix: hold memory/ready-file leases until FINAL commit/unpack finishes AND pass captured concealed epoch!
+            // F06 + F12 + N06 + J01 fix: hold memory/ready-file leases until FINAL commit/unpack finishes,
+            // pass captured concealed epoch, AND propagate authenticatedPeerID for late-commit authorization checks!
             self.clipboardEngine.applyRemoteTransfer(
                 offer: transfer.offer,
                 hlc: transfer.hlc,
                 payload: transfer.payload,
                 capturedConcealedEpoch: transfer.capturedConcealedEpoch,
+                authenticatedPeerID: authedPeerID,
                 onPayloadConsumed: {
                     memLease?.release()
                     fileLease?.release()
@@ -1013,7 +1123,8 @@ extension AppController: LinkManagerDelegate {
                 return
             }
             // J01 defense-in-depth: Reject queued inbound file drops if sender was revoked or migration-locked!
-            guard !self.settings.link.legacyIdentityMigrationRequired,
+            guard !self.settings.settingsCorruptionLocked,
+                  !self.settings.link.legacyIdentityMigrationRequired,
                   !self.settings.hasLegacyRevokedPeers,
                   !self.settings.link.revokedPeerIDs.contains(drop.authenticatedPeerID),
                   (!self.settings.link.requireTrustedPeersOnly || self.settings.link.trustedPeerIDs.contains(drop.authenticatedPeerID)) else {

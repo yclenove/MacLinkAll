@@ -18,12 +18,15 @@ struct AppSettings: Codable, Equatable {
     var trustedPeers: [String: String]
     /// N01: Optional persisted reason when upgrading from legacy non-`pk-` revocations or strict allowlist
     var legacyMigrationReason: LegacyMigrationReason?
+    /// N01 v0.1.11: Runtime-only flag set when existing UserDefaults settings data was present but failed strict decoding;
+    /// preserves the raw payload untouched and keeps networking locked until explicit user rotation/reset!
+    var settingsCorruptionLocked: Bool = false
 
     var hasLegacyRevokedPeers: Bool {
         link.revokedPeerIDs.contains { !PairingCrypto.isCryptographicPeerID($0) }
     }
 
-    static let currentSchemaVersion = 7
+    static let currentSchemaVersion = 8
     private static let storageKey = "dev.maclinkall.settings.v1"
 
     enum CodingKeys: String, CodingKey {
@@ -38,7 +41,8 @@ struct AppSettings: Codable, Equatable {
         bleKeepaliveEnabled: Bool,
         bleIntervalSeconds: Double,
         trustedPeers: [String: String] = [:],
-        legacyMigrationReason: LegacyMigrationReason? = nil
+        legacyMigrationReason: LegacyMigrationReason? = nil,
+        settingsCorruptionLocked: Bool = false
     ) {
         self.schemaVersion = schemaVersion
         self.localPeerID = localPeerID
@@ -48,6 +52,7 @@ struct AppSettings: Codable, Equatable {
         self.bleIntervalSeconds = bleIntervalSeconds
         self.trustedPeers = trustedPeers
         self.legacyMigrationReason = legacyMigrationReason
+        self.settingsCorruptionLocked = settingsCorruptionLocked
     }
 
     init(from decoder: Decoder) throws {
@@ -55,7 +60,8 @@ struct AppSettings: Codable, Equatable {
         let ver = (try? c.decode(Int.self, forKey: .schemaVersion)) ?? 1
         self.schemaVersion = ver
         self.localPeerID = (try? c.decode(String.self, forKey: .localPeerID)) ?? UUID().uuidString
-        self.link = (try? c.decode(LinkConfig.self, forKey: .link)) ?? LinkConfig()
+        // N01 v0.1.11: Strictly decode authorization-critical containers whenever present — NEVER swallow corruption into empty sets!
+        self.link = try c.decode(LinkConfig.self, forKey: .link)
         var clip = (try? c.decode(ClipboardSettings.self, forKey: .clipboard)) ?? ClipboardSettings()
         // S1-02 fix: migrate legacy 1024 MiB default up to 2048 MiB from v0.1 & v0.1.1 (schema < 3)
         if ver < 3 && clip.maxArchiveMB == 1024 {
@@ -64,8 +70,11 @@ struct AppSettings: Codable, Equatable {
         self.clipboard = clip
         self.bleKeepaliveEnabled = (try? c.decode(Bool.self, forKey: .bleKeepaliveEnabled)) ?? true
         self.bleIntervalSeconds = (try? c.decode(Double.self, forKey: .bleIntervalSeconds)) ?? 8.0
-        self.trustedPeers = (try? c.decode([String: String].self, forKey: .trustedPeers)) ?? [:]
-        self.legacyMigrationReason = try? c.decodeIfPresent(LegacyMigrationReason.self, forKey: .legacyMigrationReason)
+        self.trustedPeers = c.contains(.trustedPeers) ? try c.decode([String: String].self, forKey: .trustedPeers) : [:]
+        self.legacyMigrationReason = c.contains(.legacyMigrationReason)
+            ? try c.decodeIfPresent(LegacyMigrationReason.self, forKey: .legacyMigrationReason)
+            : nil
+        self.settingsCorruptionLocked = false
         // S1-12 + N08: keep link.trustedPeerIDs synchronized and free of revoked peers
         let combinedTrusted = Set(self.trustedPeers.keys).union(self.link.trustedPeerIDs)
         self.link.trustedPeerIDs = combinedTrusted.subtracting(self.link.revokedPeerIDs)
@@ -105,9 +114,26 @@ struct AppSettings: Codable, Equatable {
         pairingCodeReloadNeeded: Bool
     ) {
         var loaded: AppSettings
-        if let data = UserDefaults.standard.data(forKey: storageKey),
-           let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
-            loaded = decoded
+        let rawStoredData = UserDefaults.standard.data(forKey: storageKey)
+        if let data = rawStoredData {
+            do {
+                loaded = try JSONDecoder().decode(AppSettings.self, from: data)
+            } catch {
+                // N01 v0.1.11 fix: Existing configuration exists but failed strict decoding!
+                // NEVER fall back to open defaults with the old Keychain pairing code and NEVER overwrite raw bytes!
+                var locked = defaultSettings()
+                locked.link.pairingCode = ""
+                locked.link.requireTrustedPeersOnly = true
+                locked.link.requireCryptographicPeerIdentity = true
+                locked.link.legacyIdentityMigrationRequired = true
+                locked.legacyMigrationReason = .legacyRevokedPeers
+                locked.settingsCorruptionLocked = true
+                return (
+                    locked,
+                    "检测到原有设备授权配置损坏或格式异常，已保留原记录并锁定网络（请在下方「轮换新配对码」或「忽略并重置」后恢复）",
+                    true
+                )
+            }
         } else {
             loaded = defaultSettings()
         }
@@ -169,11 +195,16 @@ struct AppSettings: Codable, Equatable {
         return (loaded, warning, reloadNeeded)
     }
 
-    /// N01 fix: Saves scrubbed non-secret settings to UserDefaults and reports true/false honestly!
-    /// Never removes existing UserDefaults payload if JSON encoding unexpectedly fails.
+    /// N01 v0.1.11 fix: Saves scrubbed non-secret settings to UserDefaults atomically with rollback if `synchronize()` fails!
+    /// Never removes existing UserDefaults payload if JSON encoding fails, and refuses to overwrite corrupted raw data
+    /// unless `allowOverwriteCorrupted` is explicitly set by a dedicated user reset/rotation recovery action.
     @discardableResult
-    func saveNonSecretSettings() -> Bool {
+    func saveNonSecretSettings(allowOverwriteCorrupted: Bool = false) -> Bool {
+        if settingsCorruptionLocked && !allowOverwriteCorrupted {
+            return false
+        }
         var copy = self
+        copy.settingsCorruptionLocked = false
         // S1-16 + N08 fix: unconditionally scrub pairingCode AND keep trusted/revoked sets disjoint!
         copy.link.pairingCode = ""
         for revoked in copy.link.revokedPeerIDs {
@@ -184,8 +215,20 @@ struct AppSettings: Codable, Equatable {
         guard let data = try? JSONEncoder().encode(copy) else {
             return false
         }
-        UserDefaults.standard.set(data, forKey: Self.storageKey)
-        return UserDefaults.standard.synchronize()
+        let defaults = UserDefaults.standard
+        let previousValue = defaults.object(forKey: Self.storageKey)
+        defaults.set(data, forKey: Self.storageKey)
+        if defaults.synchronize() {
+            return true
+        }
+        // Roll back in-memory/pending defaults state so unconfirmed unlocked candidates cannot become visible later!
+        if let previousValue {
+            defaults.set(previousValue, forKey: Self.storageKey)
+        } else {
+            defaults.removeObject(forKey: Self.storageKey)
+        }
+        _ = defaults.synchronize()
+        return false
     }
 
     /// Convenience wrapper saving pairingCode to Keychain (if requested) and non-secret settings to UserDefaults.

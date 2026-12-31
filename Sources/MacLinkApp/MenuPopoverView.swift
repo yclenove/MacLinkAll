@@ -403,12 +403,14 @@ struct MenuPopoverView: View {
                                 .foregroundStyle(.orange)
                         }
 
-                        if controller.settings.link.legacyIdentityMigrationRequired || controller.settings.hasLegacyRevokedPeers {
-                            let showLegacyRevokedBanner = controller.settings.hasLegacyRevokedPeers || controller.settings.legacyMigrationReason == .legacyRevokedPeers
+                        if controller.settings.settingsCorruptionLocked || controller.settings.link.legacyIdentityMigrationRequired || controller.settings.hasLegacyRevokedPeers {
+                            let showLegacyRevokedBanner = controller.settings.settingsCorruptionLocked || controller.settings.hasLegacyRevokedPeers || controller.settings.legacyMigrationReason == .legacyRevokedPeers
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(showLegacyRevokedBanner
-                                     ? "检测到旧版设备吊销记录，为防止已撤销设备自动重连已暂锁网络："
-                                     : "严格白名单含旧版设备 ID，请选择迁移方式：")
+                                Text(controller.settings.settingsCorruptionLocked
+                                     ? "检测到原有设备授权配置损坏，已保留原记录并暂锁网络："
+                                     : (showLegacyRevokedBanner
+                                        ? "检测到旧版设备吊销记录，为防止已撤销设备自动重连已暂锁网络："
+                                        : "严格白名单含旧版设备 ID，请选择迁移方式："))
                                     .font(.caption2)
                                     .foregroundStyle(.orange)
                                 if !showLegacyRevokedBanner {
@@ -446,8 +448,7 @@ struct MenuPopoverView: View {
                         Toggle("仅允许已信任设备连接（严格白名单）", isOn: Binding(
                             get: { controller.settings.link.requireTrustedPeersOnly },
                             set: {
-                                controller.settings.link.requireTrustedPeersOnly = $0
-                                controller.saveAndApplySettings()
+                                controller.setRequireTrustedPeersOnly($0)
                             }
                         ))
                         .font(.caption)

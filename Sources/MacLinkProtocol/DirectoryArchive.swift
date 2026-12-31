@@ -349,8 +349,26 @@ public enum DirectoryArchive {
             return DirIdentity(dev: st.st_dev, ino: st.st_ino)
         }
 
-        /// Declared ahead of cleanup defer so identity-verified recursive cleanup can strictly verify every child subdir `(dev, ino)` (H01).
+        func verifyFreshlyCreatedDirectory(fd: Int32, pathLabel: String, allowGroupOtherBits: Bool = false) throws -> DirIdentity {
+            var st = Darwin.stat()
+            guard Darwin.fstat(fd, &st) == 0 else {
+                throw MacLinkError.ioFailure("fstat failed for \(pathLabel) (errno \(errno))")
+            }
+            guard (st.st_mode & S_IFMT) == S_IFDIR else {
+                throw MacLinkError.unsafeArchivePath("Non-directory inode for \(pathLabel)")
+            }
+            // H01 hardening: Freshly created private staging dirs MUST belong to our EUID and contain zero unexpected entries/modes!
+            guard st.st_uid == Darwin.geteuid(),
+                  (allowGroupOtherBits || (st.st_mode & 0o077) == 0),
+                  st.st_nlink == 2 else {
+                throw MacLinkError.unsafeArchivePath("Created directory ownership/mode/link-count check failed for \(pathLabel)")
+            }
+            return DirIdentity(dev: st.st_dev, ino: st.st_ino)
+        }
+
+        /// Declared ahead of cleanup defer so identity-verified recursive cleanup can strictly verify every child subdir AND file `(dev, ino)` (H01).
         var dirIdentityByPathBytes: [[UInt8]: DirIdentity] = [:]
+        var fileIdentityByPathBytes: [[UInt8]: DirIdentity] = [:]
 
         /// H01 fix: Pure FD-anchored, per-subdir `(dev, ino)`-verified recursive cleanup!
         /// Refuses to modify permissions, descend into, or delete any directory not recorded as created by this unpack,
@@ -375,16 +393,19 @@ public enum DirectoryArchive {
                     }
                 }
                 if entryName == "." || entryName == ".." { continue }
-                if Darwin.unlinkat(dirFD, entryName, 0) == 0 {
-                    continue
-                }
-                let unlinkErr = errno
-                guard unlinkErr == EPERM || unlinkErr == EISDIR else {
-                    continue
-                }
                 let childPathBytes = dirPathBytes.isEmpty
                     ? Array(entryName.utf8)
                     : (dirPathBytes + [0x2F] + Array(entryName.utf8))
+                // H01 hardening: Only unlink non-directory files whose `(dev, ino)` matches a file we atomically created (`O_CREAT | O_EXCL`)!
+                if let expectedFileIdent = fileIdentityByPathBytes[childPathBytes] {
+                    var fst = Darwin.stat()
+                    if Darwin.fstatat(dirFD, entryName, &fst, AT_SYMLINK_NOFOLLOW) == 0,
+                       (fst.st_mode & S_IFMT) == S_IFREG,
+                       DirIdentity(dev: fst.st_dev, ino: fst.st_ino) == expectedFileIdent {
+                        _ = Darwin.unlinkat(dirFD, entryName, 0)
+                    }
+                    continue
+                }
                 guard let expectedChildIdent = dirIdentityByPathBytes[childPathBytes] else {
                     continue
                 }
@@ -464,7 +485,7 @@ public enum DirectoryArchive {
             throw MacLinkError.ioFailure("Failed to open staging directory (errno \(errno))")
         }
 
-        let stagingRootIdentity = try statIdentity(of: stagingFD, pathLabel: "<staging-root>")
+        let stagingRootIdentity = try verifyFreshlyCreatedDirectory(fd: stagingFD, pathLabel: "<staging-root>")
         stagingRootIdentityOpt = stagingRootIdentity
         let canonicalStaging = canonicalDestParent.appendingPathComponent(stagingName, isDirectory: true).standardizedFileURL
 
@@ -545,7 +566,7 @@ public enum DirectoryArchive {
                 if dirIdentityByPathBytes[prefixBytes] == nil {
                     try ensureDirectoryBudgetAvailable()
                 }
-                let mkRes = Darwin.mkdirat(currentFD, comp, 0o755)
+                let mkRes = Darwin.mkdirat(currentFD, comp, 0o700)
                 if mkRes == 0 {
                     // F05 fix: If this exact path was previously registered, it vanished and was recreated -> reject immediately!
                     guard dirIdentityByPathBytes[prefixBytes] == nil,
@@ -562,10 +583,10 @@ public enum DirectoryArchive {
                         }
                         throw MacLinkError.ioFailure("openat failed for \(label) (errno \(errno))")
                     }
-                    // N04 fix: guarantee `nextFD` closes if `statIdentity` throws!
+                    // N04 + H01 fix: guarantee `nextFD` closes if verification throws!
                     let ident: DirIdentity
                     do {
-                        ident = try statIdentity(of: nextFD, pathLabel: label)
+                        ident = try verifyFreshlyCreatedDirectory(fd: nextFD, pathLabel: label)
                     } catch {
                         Darwin.close(nextFD)
                         throw error
@@ -671,7 +692,7 @@ public enum DirectoryArchive {
                 if dirIdentityByPathBytes[exactPathBytes] == nil {
                     try ensureDirectoryBudgetAvailable()
                 }
-                let mkRes = Darwin.mkdirat(parentFD, leafName, 0o755)
+                let mkRes = Darwin.mkdirat(parentFD, leafName, 0o700)
                 if mkRes == 0 {
                     // F05 fix: Refuse silent recreation if this exact directory path was already registered!
                     guard dirIdentityByPathBytes[exactPathBytes] == nil,
@@ -684,7 +705,7 @@ public enum DirectoryArchive {
                         throw MacLinkError.ioFailure("openat failed after mkdirat for \(safePath) (errno \(errno))")
                     }
                     defer { Darwin.close(verifyFD) }
-                    let dirIdent = try statIdentity(of: verifyFD, pathLabel: safePath)
+                    let dirIdent = try verifyFreshlyCreatedDirectory(fd: verifyFD, pathLabel: safePath)
                     guard !seenDirInodes.contains(dirIdent) else {
                         throw MacLinkError.unsafeArchivePath("Duplicate directory inode on path: \(safePath)")
                     }
@@ -722,6 +743,10 @@ public enum DirectoryArchive {
                     throw MacLinkError.ioFailure("Failed to create file \(safePath) (errno \(errno))")
                 }
                 let outFile = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                var fSt = Darwin.stat()
+                if Darwin.fstat(fd, &fSt) == 0 && (fSt.st_mode & S_IFMT) == S_IFREG {
+                    fileIdentityByPathBytes[exactPathBytes] = DirIdentity(dev: fSt.st_dev, ino: fSt.st_ino)
+                }
                 var remaining = dataLen
                 while remaining > 0 {
                     let copied: UInt64 = try autoreleasepool {
@@ -741,10 +766,21 @@ public enum DirectoryArchive {
             }
         }
 
-        // F05 + R01 + N04 + H01 fix: Single O(N) post-order DFS verifies EVERY implicit & explicit directory node
+        // F05 + R01 + N04 + H01 + K01 fix: Single O(N) post-order DFS verifies EVERY implicit & explicit directory node
         // with exact `(dev, ino)` identity bottom-up (depth <= 64 open FDs). Keep owner `0o700` rwx bits during staging
-        // so rollback never needs `fchmodat` or `O_EVTONLY`; apply final restrictive modes strictly post-publish via `postFD`!
-        let hasRestrictiveDirModes = explicitDirModeByPathBytes.values.contains { ($0 & 0o700) != 0o700 }
+        // so rollback always works via `O_RDONLY`, AND hold open verified FDs strictly for restrictive directories
+        // (`(explicitMode & 0o700) != 0o700`, capped at 64) so post-publish permission application is 100% atomic/rollbackable!
+        let maxRestrictiveDirs = 64
+        var heldRestrictiveDirs: [(fd: Int32, rollbackMode: mode_t, targetMode: mode_t)] = []
+        var restrictiveCommitted = false
+        defer {
+            for item in heldRestrictiveDirs {
+                if !restrictiveCommitted {
+                    _ = Darwin.fchmod(item.fd, item.rollbackMode)
+                }
+                Darwin.close(item.fd)
+            }
+        }
         func verifyAndRestoreSubtree(parentFD: Int32, parentPathBytes: [UInt8]) throws {
             guard let children = dirChildrenByParentBytes[parentPathBytes] else { return }
             for child in children {
@@ -753,43 +789,34 @@ public enum DirectoryArchive {
                 guard childFD >= 0 else {
                     throw MacLinkError.unsafeArchivePath("Directory vanished or became non-directory before publish: \(label)")
                 }
-                defer { Darwin.close(childFD) }
+                var transferredFD = false
+                defer { if !transferredFD { Darwin.close(childFD) } }
                 let ident = try statIdentity(of: childFD, pathLabel: label)
                 guard ident == child.expectedIdentity else {
                     throw MacLinkError.unsafeArchivePath("Directory identity mismatch before publish: \(label)")
                 }
                 try verifyAndRestoreSubtree(parentFD: childFD, parentPathBytes: child.pathBytes)
                 if let explicitMode = explicitDirModeByPathBytes[child.pathBytes] {
-                    let stagingMode = (explicitMode & 0o700) != 0o700 ? (explicitMode | 0o700) : explicitMode
-                    guard Darwin.fchmod(childFD, stagingMode) == 0 else {
-                        throw MacLinkError.ioFailure("fchmod failed for directory \(label) (errno \(errno))")
+                    if (explicitMode & 0o700) != 0o700 {
+                        guard heldRestrictiveDirs.count < maxRestrictiveDirs else {
+                            throw MacLinkError.unsafeArchivePath("Archive exceeds limit of \(maxRestrictiveDirs) restrictive directories")
+                        }
+                        let stagingMode = explicitMode | 0o700
+                        guard Darwin.fchmod(childFD, stagingMode) == 0 else {
+                            throw MacLinkError.ioFailure("fchmod failed for directory \(label) (errno \(errno))")
+                        }
+                        // Hold verified FD open in post-order so post-publish restrictive chmod + rollback never need name lookups!
+                        heldRestrictiveDirs.append((fd: childFD, rollbackMode: stagingMode, targetMode: explicitMode))
+                        transferredFD = true
+                    } else {
+                        guard Darwin.fchmod(childFD, explicitMode) == 0 else {
+                            throw MacLinkError.ioFailure("fchmod failed for directory \(label) (errno \(errno))")
+                        }
                     }
                 }
             }
         }
         try verifyAndRestoreSubtree(parentFD: stagingFD, parentPathBytes: [])
-
-        func applyRestrictiveModesPostPublish(parentFD: Int32, parentPathBytes: [UInt8]) throws {
-            guard let children = dirChildrenByParentBytes[parentPathBytes] else { return }
-            for child in children {
-                let label = String(decoding: child.pathBytes, as: UTF8.self)
-                let childFD = Darwin.openat(parentFD, child.leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-                guard childFD >= 0 else {
-                    throw MacLinkError.unsafeArchivePath("Directory vanished before final permission restore: \(label)")
-                }
-                defer { Darwin.close(childFD) }
-                let ident = try statIdentity(of: childFD, pathLabel: label)
-                guard ident == child.expectedIdentity else {
-                    throw MacLinkError.unsafeArchivePath("Directory identity mismatch during final permission restore: \(label)")
-                }
-                try applyRestrictiveModesPostPublish(parentFD: childFD, parentPathBytes: child.pathBytes)
-                if let explicitMode = explicitDirModeByPathBytes[child.pathBytes], (explicitMode & 0o700) != 0o700 {
-                    guard Darwin.fchmod(childFD, explicitMode) == 0 else {
-                        throw MacLinkError.ioFailure("Final restrictive fchmod failed for directory \(label) (errno \(errno))")
-                    }
-                }
-            }
-        }
 
         // H01 + E03 fix: Pin `stagingFD` open across the ENTIRE publish loop (and cleanup!), re-verify `stagingName`
         // before EVERY `renameatx_np(RENAME_EXCL)` attempt, verify `postFD == stagingRootIdentity` immediately after
@@ -840,11 +867,24 @@ public enum DirectoryArchive {
                       lstatDirectoryIdentity(at: publishedLivePath) == stagingRootIdentity else {
                     throw MacLinkError.unsafeArchivePath("Published directory or parent path changed concurrently during publish")
                 }
-                finalPublishedRoot = URL(fileURLWithPath: publishedLivePath, isDirectory: true)
-                activeCleanupName = nil
-                if hasRestrictiveDirModes {
-                    try applyRestrictiveModesPostPublish(parentFD: postFD, parentPathBytes: [])
+                // K01 fix: Apply restrictive modes strictly via pre-verified open FDs (atomic rollback to `0o700` on ANY error!),
+                // re-verify live kernel paths AFTER applying modes, and ONLY clear `activeCleanupName` once everything succeeds!
+                for item in heldRestrictiveDirs {
+                    guard Darwin.fchmod(item.fd, item.targetMode) == 0 else {
+                        throw MacLinkError.ioFailure("Final restrictive fchmod failed on published directory (errno \(errno))")
+                    }
                 }
+                guard let finalParentLivePath = livePath(of: destParentFD),
+                      let finalPublishedLivePath = livePath(of: postFD),
+                      finalParentLivePath == initialParentLivePath,
+                      lstatDirectoryIdentity(at: finalParentLivePath) == initialParentIdentity,
+                      URL(fileURLWithPath: finalPublishedLivePath).deletingLastPathComponent().path == finalParentLivePath,
+                      lstatDirectoryIdentity(at: finalPublishedLivePath) == stagingRootIdentity else {
+                    throw MacLinkError.unsafeArchivePath("Published directory or parent path changed concurrently during final permission restore")
+                }
+                finalPublishedRoot = URL(fileURLWithPath: finalPublishedLivePath, isDirectory: true)
+                restrictiveCommitted = true
+                activeCleanupName = nil
                 break
             }
             if errno == EEXIST {

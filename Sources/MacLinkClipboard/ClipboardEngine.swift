@@ -269,11 +269,14 @@ public final class ClipboardEngine {
     public var onPauseRequestedCancel: (() -> Void)?
     public var onCancelConcealedTransfers: (() -> Void)?
     public var activeRemotePeerIDProvider: (() -> String?)?
+    /// J01 v0.1.11: Live peer authorization callback checked before final pasteboard/cache commits on async hops.
+    public var isPeerAuthorizedProvider: ((String) -> Bool)?
 
     public let concealedPolicy: ConcealedPolicyState
 
     private var localPeerID: String
     private let pasteboard: NSPasteboard
+    private let cacheRootDir: URL
     private let loopGuard: LoopGuard
     private var pollTimer: Timer?
     private var debounceTask: Task<Void, Never>?
@@ -286,28 +289,28 @@ public final class ClipboardEngine {
     private let workQueue = DispatchQueue(label: "com.maclinkall.clipboard.work", qos: .userInitiated)
 
     private var imageCacheDir: URL {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("MacLinkAll/ClipboardImages", isDirectory: true)
+        cacheRootDir.appendingPathComponent("ClipboardImages", isDirectory: true)
     }
 
     private var filesCacheDir: URL {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("MacLinkAll/ClipboardFiles", isDirectory: true)
+        cacheRootDir.appendingPathComponent("ClipboardFiles", isDirectory: true)
     }
 
     private var stagingArchiveDir: URL {
-        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("MacLinkAll/OutboundArchives", isDirectory: true)
+        cacheRootDir.appendingPathComponent("OutboundArchives", isDirectory: true)
     }
 
     public init(
         localPeerID: String,
         settings: ClipboardSettings = ClipboardSettings(),
         pasteboard: NSPasteboard = .general,
-        concealedPolicy: ConcealedPolicyState? = nil
+        concealedPolicy: ConcealedPolicyState? = nil,
+        cacheBaseDirectory: URL? = nil
     ) {
         self.localPeerID = localPeerID
         self.pasteboard = pasteboard
+        self.cacheRootDir = cacheBaseDirectory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("MacLinkAll", isDirectory: true)
         self.settings = settings
         self.concealedPolicy = concealedPolicy ?? ConcealedPolicyState(enabled: settings.syncConcealedPasswords)
         self.concealedPolicy.setEnabled(settings.syncConcealedPasswords)
@@ -624,10 +627,17 @@ public final class ClipboardEngine {
         hlc: HLCStamp,
         payload: TransferSource,
         capturedConcealedEpoch: UInt64? = nil,
+        authenticatedPeerID: String? = nil,
         onPayloadConsumed: (@Sendable () -> Void)? = nil
     ) {
         let leaseToken = OnceLeaseRelease(onPayloadConsumed)
+        let effectiveAuthPeer = authenticatedPeerID ?? offer.originPeerID
         guard settings.syncEnabled else {
+            cleanupIfTempFile(payload)
+            leaseToken.release()
+            return
+        }
+        if let authCheck = isPeerAuthorizedProvider, !authCheck(effectiveAuthPeer) {
             cleanupIfTempFile(payload)
             leaseToken.release()
             return
@@ -663,6 +673,8 @@ public final class ClipboardEngine {
 
         commitRevision &+= 1
         let expectedCommitRev = commitRevision
+        // E04 v0.1.11 fix: Capture `historyClearRevision` at stage 0 BEFORE any background hop!
+        let expectedHistoryClearRev = historyClearRevision
 
         switch offer.kind {
         case .text, .richText:
@@ -721,9 +733,13 @@ public final class ClipboardEngine {
                     pngBytes = converted
                 }
 
-                // F06 fix: Do NOT release `leaseToken` here! Hand it through MainActor & second worker until pasteboard commit finishes!
+                // F06 + J01 + E04 fix: Do NOT release `leaseToken` here! Hand it through MainActor & second worker until pasteboard commit finishes!
                 Task { @MainActor [weak self] in
                     guard let self, self.settings.syncEnabled, expectedCommitRev == self.commitRevision else {
+                        leaseToken.release()
+                        return
+                    }
+                    if let authCheck = self.isPeerAuthorizedProvider, !authCheck(effectiveAuthPeer) {
                         leaseToken.release()
                         return
                     }
@@ -736,7 +752,9 @@ public final class ClipboardEngine {
                         imageData: pngBytes,
                         recordHistory: true,
                         expectedCommitRev: expectedCommitRev,
+                        expectedHistoryClearRev: expectedHistoryClearRev,
                         requireConcealedEpoch: requireConcealedEpoch,
+                        authenticatedPeerID: effectiveAuthPeer,
                         leaseRelease: leaseToken,
                         onDone: nil
                     )
@@ -772,6 +790,9 @@ public final class ClipboardEngine {
                     Task { @MainActor [weak self] in
                         defer { registry.removeInFlight(actualPath) }
                         guard let self, self.settings.syncEnabled, expectedCommitRev == self.commitRevision else { return }
+                        if let authCheck = self.isPeerAuthorizedProvider, !authCheck(effectiveAuthPeer) {
+                            return
+                        }
                         let pb = self.pasteboard
                         self.loopGuard.beginRemoteWrite(contentHash: offer.sha256)
                         pb.prepareForNewContents(with: .currentHostOnly)
@@ -780,14 +801,16 @@ public final class ClipboardEngine {
                         if wrote {
                             self.activeProtectedCacheURL = actualDestDir
                             registry.setActive(actualPath)
-                            self.recordHistory(
-                                offer: offer,
-                                byteCount: Int(min(offer.totalBytes, UInt64(Int.max))),
-                                storage: .unavailable,
-                                storedSHA256: offer.sha256,
-                                thumbnailPNG: nil,
-                                fromRemote: true
-                            )
+                            if expectedHistoryClearRev == self.historyClearRevision {
+                                self.recordHistory(
+                                    offer: offer,
+                                    byteCount: Int(min(offer.totalBytes, UInt64(Int.max))),
+                                    storage: .unavailable,
+                                    storedSHA256: offer.sha256,
+                                    thumbnailPNG: nil,
+                                    fromRemote: true
+                                )
+                            }
                         }
                     }
                 } catch {
@@ -1196,6 +1219,7 @@ public final class ClipboardEngine {
         let maxPayloadBytes = UInt64(maxArchiveMB) * 1024 * 1024
         let transferID = UUID()
         let revBox = captureRevisionCounter
+        let expectedHistoryClearRev = historyClearRevision
 
         workQueue.async { [weak self] in
             guard let self else { return }
@@ -1235,14 +1259,16 @@ public final class ClipboardEngine {
                         try? FileManager.default.removeItem(at: archiveURL)
                         return
                     }
-                    self.recordHistory(
-                        offer: offer,
-                        byteCount: Int(min(artifact.archiveByteCount, UInt64(Int.max))),
-                        storage: .unavailable,
-                        storedSHA256: artifact.sha256,
-                        thumbnailPNG: nil,
-                        fromRemote: false
-                    )
+                    if expectedHistoryClearRev == self.historyClearRevision {
+                        self.recordHistory(
+                            offer: offer,
+                            byteCount: Int(min(artifact.archiveByteCount, UInt64(Int.max))),
+                            storage: .unavailable,
+                            storedSHA256: artifact.sha256,
+                            thumbnailPNG: nil,
+                            fromRemote: false
+                        )
+                    }
                     self.onOutboundReady?(OutboundClipboardPayload(offer: offer, source: source, targetPeerID: boundPeerID)) { _ in }
                 }
             } catch MacLinkError.cancelled {
@@ -1333,21 +1359,23 @@ public final class ClipboardEngine {
         return wrote
     }
 
-    /// F06 + F22 + N06 + N09 fix: Detects true image format from bytes, holds upstream memory lease until final
-    /// pasteboard commit/cancel completes, and re-verifies shared concealed policy epoch!
+    /// F06 + F22 + N06 + N09 + J01 + E04 fix: Detects true image format from bytes, holds upstream memory lease until final
+    /// pasteboard commit/cancel completes, freezes `historyClearRevision` at stage 0, and re-verifies concealed epoch & peer auth!
     private func commitImageToLocalPasteboardAsync(
         offer: ClipOfferPayload,
         imageData: Data,
         recordHistory shouldRecord: Bool,
         expectedCommitRev: UInt64,
+        expectedHistoryClearRev: UInt64? = nil,
         requireConcealedEpoch: UInt64?,
+        authenticatedPeerID: String? = nil,
         leaseRelease: OnceLeaseRelease?,
         onDone: (@MainActor @Sendable (Bool) -> Void)?
     ) {
         let dualWrite = settings.wechatDualWriteEnabled && !offer.isConcealed
         let imgDir = imageCacheDir
         let isConcealed = offer.isConcealed
-        let expectedHistoryClearRev = historyClearRevision
+        let frozenHistoryClearRev = expectedHistoryClearRev ?? historyClearRevision
 
         workQueue.async { [weak self] in
             guard let self else {
@@ -1430,6 +1458,11 @@ public final class ClipboardEngine {
                     onDone?(false)
                     return
                 }
+                if let authPeer = authenticatedPeerID, let authCheck = self.isPeerAuthorizedProvider, !authCheck(authPeer) {
+                    if let url = cachedFileURL { try? FileManager.default.removeItem(at: url) }
+                    onDone?(false)
+                    return
+                }
                 if let epoch = requireConcealedEpoch {
                     guard self.settings.syncConcealedPasswords && self.concealedPolicy.isAllowed(capturedEpoch: epoch) else {
                         if let url = cachedFileURL { try? FileManager.default.removeItem(at: url) }
@@ -1465,7 +1498,7 @@ public final class ClipboardEngine {
                         self.activeProtectedCacheURL = url
                         registry.setActive(url.standardizedFileURL.path)
                     }
-                    if shouldRecord && expectedHistoryClearRev == self.historyClearRevision {
+                    if shouldRecord && frozenHistoryClearRev == self.historyClearRevision {
                         let storage: HistoryStorage
                         if isConcealed {
                             storage = .unavailable

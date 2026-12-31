@@ -95,11 +95,12 @@ public struct LinkConfig: Codable, Equatable, Sendable {
         self.pinnedInterfaceName = try? c.decodeIfPresent(String.self, forKey: .pinnedInterfaceName)
         self.manualPeerHost = (try? c.decode(String.self, forKey: .manualPeerHost)) ?? ""
         self.manualPeerPort = (try? c.decode(UInt16.self, forKey: .manualPeerPort)) ?? MacLinkConstants.defaultPort
-        self.trustedPeerIDs = (try? c.decode(Set<String>.self, forKey: .trustedPeerIDs)) ?? []
-        self.revokedPeerIDs = (try? c.decode(Set<String>.self, forKey: .revokedPeerIDs)) ?? []
-        self.requireTrustedPeersOnly = (try? c.decode(Bool.self, forKey: .requireTrustedPeersOnly)) ?? false
-        self.requireCryptographicPeerIdentity = (try? c.decode(Bool.self, forKey: .requireCryptographicPeerIdentity)) ?? true
-        self.legacyIdentityMigrationRequired = (try? c.decode(Bool.self, forKey: .legacyIdentityMigrationRequired)) ?? false
+        // N01 v0.1.11 fix: Strictly decode authorization-critical fields when present — never swallow corruption into open defaults!
+        self.trustedPeerIDs = c.contains(.trustedPeerIDs) ? try c.decode(Set<String>.self, forKey: .trustedPeerIDs) : []
+        self.revokedPeerIDs = c.contains(.revokedPeerIDs) ? try c.decode(Set<String>.self, forKey: .revokedPeerIDs) : []
+        self.requireTrustedPeersOnly = c.contains(.requireTrustedPeersOnly) ? try c.decode(Bool.self, forKey: .requireTrustedPeersOnly) : false
+        self.requireCryptographicPeerIdentity = c.contains(.requireCryptographicPeerIdentity) ? try c.decode(Bool.self, forKey: .requireCryptographicPeerIdentity) : true
+        self.legacyIdentityMigrationRequired = c.contains(.legacyIdentityMigrationRequired) ? try c.decode(Bool.self, forKey: .legacyIdentityMigrationRequired) : false
     }
 
     /// N03 fix: Compare `pairingCode` strictly by UTF-8 bytes rather than Swift Unicode canonical equivalence!
@@ -595,6 +596,11 @@ private final class ActivePeerConnection: @unchecked Sendable {
     /// J01: Prevents pre-switch queued clipboard / concealed offers on draining connections from resurrecting after pause/disable
     var rejectClipboardDuringDrain: Bool = false
     var rejectConcealedDuringDrain: Bool = false
+    /// J01 v0.1.11: Captured pause/concealed-disable generations while active so retiring to drain inherits prior pauses!
+    var acceptedPauseGen: UInt64 = 0
+    var acceptedConcealedDisableGen: UInt64 = 0
+    /// E01 v0.1.11: Server-side upgrade probe holding transaction lock while old link TCP FIN flushes
+    var awaitingServerUpgradeFIN: Bool = false
 
     var hasActiveTransfers: Bool {
         activeSmallOutbound != nil || activeLargeOutbound != nil
@@ -750,6 +756,11 @@ public final class LinkManager: @unchecked Sendable {
     private var rejectedOrdinaryDuringUpgradeCount: Int = 0
     /// F07: Transfers held during a specific upgrade transaction (explicitly owned by `upgradeTransactionID`!)
     private var deferredDuringUpgrade: [(transfer: OutboundStreamingTransfer, expectedPeerID: String, upgradeTransactionID: UUID)] = []
+    /// J01 v0.1.11: Monotonic generations incremented on pause / concealed disable so active connections promoted to drain inherit them!
+    private var clipboardPauseGeneration: UInt64 = 0
+    private var concealedDisableGeneration: UInt64 = 0
+    /// J03 v0.1.11: Bounded queue for ACKs produced during the microsecond FIN/promotion gap targeting the upgrading peer.
+    private var pendingFileDropAcksDuringUpgrade: [(ack: FileDropAckPayload, peerID: String)] = []
     private var pingTimer: DispatchSourceTimer?
     private var reconnectTimer: DispatchSourceTimer?
     private var pingSequence: UInt64 = 0
@@ -1012,6 +1023,7 @@ public final class LinkManager: @unchecked Sendable {
     }
 
     private func cancelPendingClipboardTransfersLocked() {
+        clipboardPauseGeneration &+= 1
         for item in deferredDuringUpgrade where item.transfer.isClipboard {
             item.transfer.cleanup(completedNormally: false, failureReason: "剪贴板同步已暂停")
         }
@@ -1024,7 +1036,8 @@ public final class LinkManager: @unchecked Sendable {
             for id in drainingClipIDs {
                 draining.incomingTransfers.removeValue(forKey: id)?.abortAndCleanup()
             }
-            if draining.remoteSendEnded && draining.incomingTransfers.isEmpty {
+            // E01 v0.1.11 fix: Honor Server's bounded 3s drain window instead of closing immediately upon pause!
+            if !draining.isServerDraining && draining.remoteSendEnded && draining.incomingTransfers.isEmpty {
                 closeDrainingConnectionLocked(id: draining.id)
             }
         }
@@ -1067,6 +1080,7 @@ public final class LinkManager: @unchecked Sendable {
     }
 
     private func cancelConcealedClipboardTransfersLocked() {
+        concealedDisableGeneration &+= 1
         for item in deferredDuringUpgrade where item.transfer.isConcealed {
             item.transfer.cleanup(completedNormally: false, failureReason: "已关闭密码跨机同步")
         }
@@ -1079,7 +1093,8 @@ public final class LinkManager: @unchecked Sendable {
             for id in drainingSecIDs {
                 draining.incomingTransfers.removeValue(forKey: id)?.abortAndCleanup()
             }
-            if draining.remoteSendEnded && draining.incomingTransfers.isEmpty {
+            // E01 v0.1.11 fix: Honor Server's bounded 3s drain window instead of closing immediately!
+            if !draining.isServerDraining && draining.remoteSendEnded && draining.incomingTransfers.isEmpty {
                 closeDrainingConnectionLocked(id: draining.id)
             }
         }
@@ -1197,6 +1212,7 @@ public final class LinkManager: @unchecked Sendable {
                         self.closeDrainingConnectionLocked(id: draining.id)
                     }
                 }
+                self.pendingFileDropAcksDuringUpgrade.removeAll { !self.isPeerAllowedLocked(peerID: $0.peerID) }
                 if self.activePeer == nil && self.networkActive {
                     self.authFailedTargetKeys.removeAll()
                     self.failedTargetCooldownUntil.removeAll()
@@ -1453,6 +1469,15 @@ public final class LinkManager: @unchecked Sendable {
                   preferred.session?.remoteIdentity.peerID == expectedPeerID {
             targetConn = preferred
         } else {
+            // J03 v0.1.11 fix: Preserve ACKs produced during the microsecond FIN/promotion gap for the upgrading peer!
+            let upgradingSamePeer = pendingByID.values.contains {
+                ($0.awaitingUpgradeConfirmFromServer || $0.awaitingServerUpgradeFIN)
+                    && !$0.isClosed
+                    && $0.session?.remoteIdentity.peerID == expectedPeerID
+            }
+            if upgradingSamePeer && pendingFileDropAcksDuringUpgrade.count < 32 {
+                pendingFileDropAcksDuringUpgrade.append((ack, expectedPeerID))
+            }
             return
         }
         guard targetConn.session != nil else { return }
@@ -1572,6 +1597,7 @@ public final class LinkManager: @unchecked Sendable {
         pathMonitor?.cancel()
         pathMonitor = nil
         drainAllDeferredTransfersLocked(onto: nil)
+        pendingFileDropAcksDuringUpgrade.removeAll()
         cancelAllPendingLocked()
         closeAllDrainingConnectionsLocked()
         teardownActivePeerLocked()
@@ -1881,6 +1907,13 @@ public final class LinkManager: @unchecked Sendable {
         }
     }
 
+    private func activeUpgradeAwaitingAnySideLocked() -> ActivePeerConnection? {
+        if let clientProbe = activeUpgradeProbeAwaitingConfirmLocked() {
+            return clientProbe
+        }
+        return pendingByID.values.first { $0.awaitingServerUpgradeFIN && !$0.isClosed }
+    }
+
     private func hasPendingOutboundDialLocked() -> Bool {
         pendingByID.values.contains { !$0.targetKey.hasPrefix("inbound:") }
     }
@@ -2173,6 +2206,16 @@ public final class LinkManager: @unchecked Sendable {
                     peerConn.incomingTransfers.removeAll()
                     return
                 }
+                // E01 v0.1.11 fix: If old link FIN arrives on Client before P's reverse confirm, explicitly send our
+                // write-side FIN first inside a brief drain rather than silently calling `cancel()` directly!
+                if activePeer?.id == peerConn.id,
+                   let liveProbe = activeUpgradeProbeAwaitingConfirmLocked(),
+                   liveProbe.upgradeReplacedConnectionID == peerConn.id {
+                    activePeer = nil
+                    syncActiveSummaryLocked()
+                    retireReplacedConnectionForDrainLocked(peerConn, isServerSide: false)
+                    return
+                }
                 self.dropConnectionLocked(peerConn, reason: "对端断开连接")
                 return
             }
@@ -2313,13 +2356,24 @@ public final class LinkManager: @unchecked Sendable {
             return false
         }
 
-        // F07 fix: Check upgrade-probe lock BEFORE `if let existing = activePeer`!
-        // Even when the replaced old link already hit EOF (`activePeer == nil`), ordinary inbound/outbound
-        // connections MUST NOT hijack `activePeer` while an upgrade probe is awaiting reverse confirmation!
+        // F07 + E01 fix: Check BOTH client-side upgrade-probe lock AND server-side FIN-wait transaction lock
+        // BEFORE `if let existing = activePeer`!
         if confirmedUpgradeExistingID == nil,
-           let awaitingProbe = activeUpgradeProbeAwaitingConfirmLocked(),
+           let awaitingProbe = activeUpgradeAwaitingAnySideLocked(),
            awaitingProbe.id != peerConn.id {
             rejectedOrdinaryDuringUpgradeCount += 1
+            peerConn.cleanupAllTransfers()
+            peerConn.connection.stateUpdateHandler = nil
+            peerConn.connection.viabilityUpdateHandler = nil
+            peerConn.connection.cancel()
+            return false
+        }
+
+        // J03 v0.1.11 fix: Check draining inbound transfers from OTHER peers even when `activePeer == nil`!
+        if confirmedUpgradeExistingID == nil,
+           drainingReplacedConnections.values.contains(where: {
+               $0.session?.remoteIdentity.peerID != newRemote && !$0.incomingTransfers.isEmpty
+           }) {
             peerConn.cleanupAllTransfers()
             peerConn.connection.stateUpdateHandler = nil
             peerConn.connection.viabilityUpdateHandler = nil
@@ -2398,9 +2452,19 @@ public final class LinkManager: @unchecked Sendable {
         failedTargetCooldownUntil.removeValue(forKey: peerConn.targetKey)
         lastInboundAuthFailureAt = .distantPast
         activePeer = peerConn
+        peerConn.acceptedPauseGen = clipboardPauseGeneration
+        peerConn.acceptedConcealedDisableGen = concealedDisableGeneration
         reconnectBackoffIndex = 0
         syncActiveSummaryLocked()
         notifyActiveStateLocked(peerConn)
+        // J03 v0.1.11 fix: Flush any ACKs queued during the microsecond FIN/promotion gap strictly to the matching authenticated peer!
+        if !pendingFileDropAcksDuringUpgrade.isEmpty {
+            let queued = pendingFileDropAcksDuringUpgrade
+            pendingFileDropAcksDuringUpgrade.removeAll()
+            for item in queued where item.peerID == newRemote {
+                sendFileDropAckLocked(item.ack, toPeerID: item.peerID)
+            }
+        }
         // F07 fix: Drain deferred transfers owned by this promoted upgrade transaction (Gap A & normal upgrade)!
         if let txID = peerConn.upgradeTransactionID {
             drainDeferredTransfersLocked(forTransactionID: txID, onto: peerConn)
@@ -2413,6 +2477,9 @@ public final class LinkManager: @unchecked Sendable {
 
     private func handleEncryptedFrameLocked(_ frame: WireFrame, on peerConn: ActivePeerConnection) throws {
         // S1-12: strictly block ANY business frame before handshakeConfirm completes
+        if peerConn.awaitingServerUpgradeFIN {
+            return
+        }
         if !peerConn.handshakeCompleted {
             guard peerConn.role == .server, frame.type == .handshakeConfirm else {
                 throw MacLinkError.authenticationFailed
@@ -2424,9 +2491,6 @@ public final class LinkManager: @unchecked Sendable {
                   isPeerAllowedLocked(peerID: confirm.peerID) else {
                 throw MacLinkError.authenticationFailed
             }
-            peerConn.handshakeCompleted = true
-            peerConn.handshakeDeadlineTimer?.cancel()
-            peerConn.handshakeDeadlineTimer = nil
 
             if confirm.isUpgradeProbe == true {
                 guard let upgradeID = confirm.upgradeID else {
@@ -2438,11 +2502,12 @@ public final class LinkManager: @unchecked Sendable {
                 if let existing, existing.id != peerConn.id {
                     updateInterfaceMetadataLocked(for: peerConn)
                     // F07 + E01: Only accept upgrade if existing is same peer, completely idle (including queued control frames),
-                    // and new link is strictly better!
+                    // no other server FIN wait is active, and new link is strictly better!
                     canAcceptUpgrade = (!existing.hasActiveTransfers)
                         && !existing.controlSendInFlight
                         && existing.controlSendQueue.isEmpty
                         && !existing.localSendEnded
+                        && !pendingByID.values.contains(where: { $0.awaitingServerUpgradeFIN })
                         && (existing.session?.remoteIdentity.peerID == confirm.peerID)
                         && (peerConn.linkTier < existing.linkTier)
                     expectedExistingID = existing.id
@@ -2468,27 +2533,47 @@ public final class LinkManager: @unchecked Sendable {
                 let ackFrame = WireFrame(type: .handshakeConfirm, hlc: clock.tick(), payload: ackBytes)
                 let wire = try FrameCodec.encodeWirePacket(body: try session.encrypt(ackFrame))
                 if let existing, existing.id == expectedExistingID {
-                    // E01 fix: Send TCP write-side half-close (FIN) on old link FIRST so every pre-switch byte submitted
-                    // on `existing` is strictly ordered ahead of `FIN` and NO post-switch write can ever occur on `existing`.
-                    // Wait for `.contentProcessed` on `FIN` before transmitting reverse `handshakeConfirm` on `peerConn`!
-                    sendHalfCloseFINLocked(on: existing) { [weak self, weak peerConn] in
-                        guard let self, let peerConn,
-                              self.isRunning, self.networkActive, !self.isSleeping,
-                              !peerConn.isClosed, self.pendingByID[peerConn.id] != nil,
-                              self.isPeerAllowedLocked(peerID: confirm.peerID) else {
+                    // E01 v0.1.11 fix: Hold explicit transaction lock (`awaitingServerUpgradeFIN = true`) AND keep
+                    // `handshakeDeadlineTimer` running while TCP write-side FIN flushes on `existing`.
+                    // On FIN error OR unexpected replacement of `existing`, abort `peerConn` instead of confirming!
+                    peerConn.awaitingServerUpgradeFIN = true
+                    sendHalfCloseFINLocked(on: existing) { [weak self, weak peerConn, weak existing] finError in
+                        guard let self, let peerConn else { return }
+                        peerConn.awaitingServerUpgradeFIN = false
+                        if let finError {
+                            if let existing {
+                                self.dropConnectionLocked(existing, reason: "旧链路半关闭失败: \(finError.localizedDescription)")
+                            }
+                            self.dropConnectionLocked(peerConn, reason: "旧链路半关闭失败: \(finError.localizedDescription)")
                             return
                         }
+                        guard self.isRunning, self.networkActive, !self.isSleeping,
+                              !peerConn.isClosed, self.pendingByID[peerConn.id] != nil,
+                              self.isPeerAllowedLocked(peerID: confirm.peerID),
+                              (self.activePeer?.id == expectedExistingID || self.activePeer == nil) else {
+                            self.dropConnectionLocked(peerConn, reason: "升级事务已过期或被替代")
+                            return
+                        }
+                        peerConn.handshakeCompleted = true
+                        peerConn.handshakeDeadlineTimer?.cancel()
+                        peerConn.handshakeDeadlineTimer = nil
                         self.sendRawLocked(wire, on: peerConn, completion: nil)
                         let currentExistingID = (self.activePeer?.id == expectedExistingID) ? expectedExistingID : nil
                         _ = self.promoteToActivePeerLocked(peerConn, confirmedUpgradeExistingID: currentExistingID)
                     }
                 } else {
+                    peerConn.handshakeCompleted = true
+                    peerConn.handshakeDeadlineTimer?.cancel()
+                    peerConn.handshakeDeadlineTimer = nil
                     sendRawLocked(wire, on: peerConn, completion: nil)
                     _ = promoteToActivePeerLocked(peerConn, confirmedUpgradeExistingID: expectedExistingID)
                 }
                 return
             }
 
+            peerConn.handshakeCompleted = true
+            peerConn.handshakeDeadlineTimer?.cancel()
+            peerConn.handshakeDeadlineTimer = nil
             _ = promoteToActivePeerLocked(peerConn, confirmedUpgradeExistingID: nil)
             return
         }
@@ -2524,7 +2609,7 @@ public final class LinkManager: @unchecked Sendable {
         if isDraining {
             guard !peerConn.remoteSendEnded else { return }
             switch frame.type {
-            case .clipChunk, .clipCommit, .transferCancel:
+            case .clipChunk, .clipCommit, .transferCancel, .fileDropAck:
                 break
             case .clipOffer, .fileDropOffer:
                 guard Date() < peerConn.drainOfferCutoffAt else { return }
@@ -2678,14 +2763,14 @@ public final class LinkManager: @unchecked Sendable {
                     sendFileDropAckLocked(FileDropAckPayload(transferID: dropOffer.transferID, succeeded: false, errorMessage: error.localizedDescription), toPeerID: authedPeerID, preferredConnection: peerConn)
                 }
             }
-            if isDraining && peerConn.remoteSendEnded && peerConn.incomingTransfers.isEmpty {
+            if isDraining && !peerConn.isServerDraining && peerConn.remoteSendEnded && peerConn.incomingTransfers.isEmpty {
                 closeDrainingConnectionLocked(id: peerConn.id)
             }
 
         case .clipCommit:
             guard let commit = try? JSONDecoder().decode(ClipCommitPayload.self, from: frame.payload) else { return }
             finalizeIncomingTransferLocked(transferID: commit.transferID, commitSHA: commit.sha256, on: peerConn)
-            if isDraining && peerConn.remoteSendEnded && peerConn.incomingTransfers.isEmpty {
+            if isDraining && !peerConn.isServerDraining && peerConn.remoteSendEnded && peerConn.incomingTransfers.isEmpty {
                 closeDrainingConnectionLocked(id: peerConn.id)
             }
 
@@ -2697,7 +2782,7 @@ public final class LinkManager: @unchecked Sendable {
             if let cancel = try? JSONDecoder().decode(TransferCancelPayload.self, from: frame.payload) {
                 if isDraining {
                     peerConn.incomingTransfers.removeValue(forKey: cancel.transferID)?.abortAndCleanup()
-                    if peerConn.remoteSendEnded && peerConn.incomingTransfers.isEmpty {
+                    if !peerConn.isServerDraining && peerConn.remoteSendEnded && peerConn.incomingTransfers.isEmpty {
                         closeDrainingConnectionLocked(id: peerConn.id)
                     }
                 } else {
@@ -3220,9 +3305,9 @@ public final class LinkManager: @unchecked Sendable {
         return submitted == true
     }
 
-    private func sendHalfCloseFINLocked(on peerConn: ActivePeerConnection, completion: (@Sendable () -> Void)? = nil) {
+    private func sendHalfCloseFINLocked(on peerConn: ActivePeerConnection, completion: (@Sendable (NWError?) -> Void)? = nil) {
         guard !peerConn.isClosed, !peerConn.localSendEnded else {
-            completion?()
+            completion?(peerConn.isClosed ? .posix(.ECONNRESET) : nil)
             return
         }
         peerConn.localSendEnded = true
@@ -3231,9 +3316,9 @@ public final class LinkManager: @unchecked Sendable {
             content: nil,
             contentContext: .finalMessage,
             isComplete: true,
-            completion: .contentProcessed { [weak self] _ in
+            completion: .contentProcessed { [weak self] error in
                 guard let self, self.generation == connGen else { return }
-                completion?()
+                completion?(error)
             }
         )
     }
@@ -3418,19 +3503,29 @@ public final class LinkManager: @unchecked Sendable {
         oldConn.cleanupOutboundTransfersOnly()
         // E01 fix: Enforce TCP write-side cutoff (FIN) in BOTH directions once retired so neither peer can emit
         // post-switch frames on the old link, while keeping the receive direction open to drain pre-FIN messages!
-        sendHalfCloseFINLocked(on: oldConn)
         if !isServerSide && oldConn.remoteSendEnded && oldConn.incomingTransfers.isEmpty {
-            oldConn.cleanupAllTransfers()
-            oldConn.connection.stateUpdateHandler = nil
-            oldConn.connection.viabilityUpdateHandler = nil
-            oldConn.connection.cancel()
+            sendHalfCloseFINLocked(on: oldConn) { [weak oldConn] _ in
+                guard let oldConn else { return }
+                oldConn.cleanupAllTransfers()
+                oldConn.connection.stateUpdateHandler = nil
+                oldConn.connection.viabilityUpdateHandler = nil
+                oldConn.connection.cancel()
+            }
             return
         }
+        sendHalfCloseFINLocked(on: oldConn)
         // Bound draining pool (max 4 entries) so repeated upgrades can never accumulate sockets
         while drainingReplacedConnections.count >= 4, let oldestID = drainingReplacedConnections.keys.first {
             closeDrainingConnectionLocked(id: oldestID)
         }
         oldConn.isServerDraining = isServerSide
+        // J01 v0.1.11 fix: Inherit pause / concealed-disable events that happened while `oldConn` was still active!
+        if oldConn.acceptedPauseGen != clipboardPauseGeneration {
+            oldConn.rejectClipboardDuringDrain = true
+        }
+        if oldConn.acceptedConcealedDisableGen != concealedDisableGeneration {
+            oldConn.rejectConcealedDuringDrain = true
+        }
         oldConn.drainOfferCutoffAt = Date().addingTimeInterval(3.0)
         drainingReplacedConnections[oldConn.id] = oldConn
         let drainTimeout: TimeInterval = isServerSide ? 3.0 : 10.0
@@ -3467,6 +3562,7 @@ public final class LinkManager: @unchecked Sendable {
         }
         let wasPendingUnfinishedOutbound = (!peerConn.handshakeCompleted && !peerConn.isUpgradeProbe && !peerConn.targetKey.hasPrefix("inbound:"))
         let wasUpgradeProbe = peerConn.isUpgradeProbe
+        peerConn.awaitingServerUpgradeFIN = false
         pendingByID.removeValue(forKey: peerConn.id)
         pendingTargetKeys.remove(peerConn.targetKey)
         peerConn.cleanupAllTransfers()

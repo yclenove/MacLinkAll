@@ -931,26 +931,63 @@ struct MacLinkSelftestMain {
             } catch MacLinkError.archiveTooLarge { overflowBlocked = true }
             try check(overflowBlocked, "UInt64 addition carry overflow must throw archiveTooLarge")
 
-            // J04: Directory budget checked strictly BEFORE mkdirat (no unregistered dir left behind!)
+            // J04 (N05/#4): Craft a RAW archive with entryCount=1 (passes header limit <= 3!) whose nested path
+            // forces creation of 4 implicit directories, hitting `ensureDirectoryBudgetAvailable()` strictly BEFORE `mkdirat`!
             let j04Parent = tmp.appendingPathComponent("j04_parent", isDirectory: true)
             try fm.createDirectory(at: j04Parent, withIntermediateDirectories: true)
-            let j04Src = tmp.appendingPathComponent("j04_src", isDirectory: true)
-            let j04Deep = j04Src.appendingPathComponent("d1/d2/d3/d4", isDirectory: true)
-            try fm.createDirectory(at: j04Deep, withIntermediateDirectories: true)
-            try Data("j04".utf8).write(to: j04Deep.appendingPathComponent("leaf.txt"))
-            let j04Arch = tmp.appendingPathComponent("j04.mlar")
-            _ = try DirectoryArchive.packToFile(urls: [j04Src], destinationArchiveURL: j04Arch)
+            var j04Arch = Data(MacLinkConstants.archiveMagic)
+            var j04One = UInt32(1).bigEndian
+            withUnsafeBytes(of: &j04One) { j04Arch.append(contentsOf: $0) }
+            j04Arch.append(0) // regular file
+            var j04Mode = UInt16(0o644).bigEndian
+            withUnsafeBytes(of: &j04Mode) { j04Arch.append(contentsOf: $0) }
+            let j04Path = Data("d1/d2/d3/d4/leaf.txt".utf8)
+            var j04PathLen = UInt32(j04Path.count).bigEndian
+            withUnsafeBytes(of: &j04PathLen) { j04Arch.append(contentsOf: $0) }
+            j04Arch.append(j04Path)
+            var j04DataLen = UInt64(3).bigEndian
+            withUnsafeBytes(of: &j04DataLen) { j04Arch.append(contentsOf: $0) }
+            j04Arch.append(Data("j04".utf8))
+            let j04File = tmp.appendingPathComponent("j04_implicit.mlar")
+            try j04Arch.write(to: j04File)
             var j04Blocked = false
             do {
                 _ = try DirectoryArchive.unpackFromFileWithRoot(
-                    archiveURL: j04Arch,
+                    archiveURL: j04File,
                     to: j04Parent.appendingPathComponent("out"),
                     maxArchiveEntries: 3
                 )
             } catch MacLinkError.archiveTooLarge { j04Blocked = true }
-            try check(j04Blocked, "Over-budget directory tree must throw archiveTooLarge (J04)")
-            let j04Leftovers = (try? fm.contentsOfDirectory(atPath: j04Parent.path)) ?? []
-            try check(j04Leftovers.isEmpty, "J04 must leave ZERO staging directories after directory-budget rejection, found \(j04Leftovers)")
+            try check(j04Blocked, "Implicit directory count exceeding maxArchiveEntries must throw archiveTooLarge (J04)")
+            let j04Leftovers = try fm.contentsOfDirectory(atPath: j04Parent.path)
+            try check(j04Leftovers.isEmpty, "J04 must leave ZERO staging directories after implicit dir-budget rejection, found \(j04Leftovers)")
+
+            // K01: Archive exceeding 64 restrictive directories MUST fail cleanly while still in staging (zero leftovers!)
+            var k01Arch = Data(MacLinkConstants.archiveMagic)
+            var k01Cnt = UInt32(65).bigEndian
+            withUnsafeBytes(of: &k01Cnt) { k01Arch.append(contentsOf: $0) }
+            var k01Mode = UInt16(0o000).bigEndian
+            var k01Zero = UInt64(0).bigEndian
+            for idx in 0..<65 {
+                k01Arch.append(1)
+                withUnsafeBytes(of: &k01Mode) { k01Arch.append(contentsOf: $0) }
+                let rn = Data("r\(idx)".utf8)
+                var rl = UInt32(rn.count).bigEndian
+                withUnsafeBytes(of: &rl) { k01Arch.append(contentsOf: $0) }
+                k01Arch.append(rn)
+                withUnsafeBytes(of: &k01Zero) { k01Arch.append(contentsOf: $0) }
+            }
+            let k01Parent = tmp.appendingPathComponent("k01_parent", isDirectory: true)
+            try fm.createDirectory(at: k01Parent, withIntermediateDirectories: true)
+            let k01File = tmp.appendingPathComponent("k01_65.mlar")
+            try k01Arch.write(to: k01File)
+            var k01Rejected = false
+            do {
+                _ = try DirectoryArchive.unpackFromFileWithRoot(archiveURL: k01File, to: k01Parent.appendingPathComponent("out"))
+            } catch MacLinkError.unsafeArchivePath { k01Rejected = true }
+            try check(k01Rejected, "K01 archive with 65 restrictive dirs must fail cleanly before publish")
+            let k01Leftovers = try fm.contentsOfDirectory(atPath: k01Parent.path)
+            try check(k01Leftovers.isEmpty, "K01 staging rollback must leave ZERO directories, found \(k01Leftovers)")
 
             // H01: Restrictive 0o000 child directory cleans up cleanly via verified FD (`O_EVTONLY` + `fchmod`) with zero `fchmodat`!
             var h01Arch = Data(MacLinkConstants.archiveMagic)
@@ -1430,7 +1467,9 @@ struct MacLinkSelftestMain {
                 let pb = NSPasteboard.withUniqueName()
                 defer { pb.releaseGlobally() }
 
-                let engine = ClipboardEngine(localPeerID: "mac-rx", settings: ClipboardSettings(), pasteboard: pb)
+                let t13Cache = FileManager.default.temporaryDirectory.appendingPathComponent("mla-t13-cache-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: t13Cache) }
+                let engine = ClipboardEngine(localPeerID: "mac-rx", settings: ClipboardSettings(), pasteboard: pb, cacheBaseDirectory: t13Cache)
                 engine.activeRemotePeerIDProvider = { "mac-tx" }
                 engine.onOutboundReady = { payload, done in
                     replayedPayloads.mutate { $0.append(payload) }
@@ -1489,7 +1528,7 @@ struct MacLinkSelftestMain {
                 let pb = NSPasteboard.withUniqueName()
                 defer { pb.releaseGlobally() }
 
-                let engine = ClipboardEngine(localPeerID: "mac-a", settings: ClipboardSettings(), pasteboard: pb)
+                let engine = ClipboardEngine(localPeerID: "mac-a", settings: ClipboardSettings(), pasteboard: pb, cacheBaseDirectory: tmp.appendingPathComponent("clip-cache"))
                 engine.activeRemotePeerIDProvider = { currentPeer.value }
                 engine.onOutboundReady = { payload, done in
                     sentOffers.mutate { $0.append(payload.offer) }
@@ -1519,7 +1558,9 @@ struct MacLinkSelftestMain {
                 let pb = NSPasteboard.withUniqueName()
                 defer { pb.releaseGlobally() }
 
-                let engine = ClipboardEngine(localPeerID: "mac-local", settings: ClipboardSettings(), pasteboard: pb)
+                let t15Cache = FileManager.default.temporaryDirectory.appendingPathComponent("mla-t15-cache-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: t15Cache) }
+                let engine = ClipboardEngine(localPeerID: "mac-local", settings: ClipboardSettings(), pasteboard: pb, cacheBaseDirectory: t15Cache)
                 engine.activeRemotePeerIDProvider = { currentPeer.value }
                 engine.onOutboundReady = { p, done in
                     sent.mutate { $0.append(p) }
@@ -1619,7 +1660,7 @@ struct MacLinkSelftestMain {
             MainActor.assumeIsolated {
                 let pb = NSPasteboard.withUniqueName()
                 let pbNameRaw = pb.name.rawValue
-                let engine = ClipboardEngine(localPeerID: srvID.peerID, settings: ClipboardSettings(), pasteboard: pb, concealedPolicy: server.concealedPolicy)
+                let engine = ClipboardEngine(localPeerID: srvID.peerID, settings: ClipboardSettings(), pasteboard: pb, concealedPolicy: server.concealedPolicy, cacheBaseDirectory: tmp.appendingPathComponent("clip-cache"))
                 sCol.onClipReceived = { transfer in
                     let memLease = transfer.memoryLease
                     Task { @MainActor in
@@ -1853,7 +1894,10 @@ struct MacLinkSelftestMain {
             var seenL = 0
             for ev in events {
                 if ev.isLarge {
-                    if curSRun.count == 3 && Set(curSRun.map(\.transferID)).count >= 2 && seenL < 32 {
+                    if curSRun.count == 3
+                        && Set(curSRun.map(\.transferID)).count >= 2
+                        && curSRun.map(\.chunkIndex) == [0, 1, 0]
+                        && seenL < 32 {
                         sawCrossMessageQuota3ThenL = true
                     }
                     seenL += 1
@@ -2282,13 +2326,23 @@ struct MacLinkSelftestMain {
             let p6PingSem = DispatchSemaphore(value: 0)
             let p6AckSem = DispatchSemaphore(value: 0)
             let p6AckIDs = LockedBox<[UUID]>([])
+            let p6AckPayloads = LockedBox<[FileDropAckPayload]>([])
+            let p6CancelIDs = LockedBox<[UUID]>([])
+            let p6CancelSem = DispatchSemaphore(value: 0)
             listenerP6.newConnectionHandler = { conn in
                 let s = RawV3TestPeerSession(conn: conn, queue: q, serverIdentity: srvID, serverKey: srvKey, pairingCode: code, holdUpgradeConfirm: true) { sess, frame in
                     if frame.type == .handshakeConfirm { gotP6Sem.signal() }
                     else if frame.type == .ping { sess.sendEncrypted(type: .pong, payload: frame.payload); p6PingSem.signal() }
+                    else if frame.type == .transferCancel {
+                        if let c = try? JSONDecoder().decode(TransferCancelPayload.self, from: frame.payload), c.reason == "memory_budget_exceeded" {
+                            p6CancelIDs.mutate { $0.append(c.transferID) }
+                            p6CancelSem.signal()
+                        }
+                    }
                     else if frame.type == .fileDropAck {
                         if let ack = try? JSONDecoder().decode(FileDropAckPayload.self, from: frame.payload) {
                             p6AckIDs.mutate { $0.append(ack.transferID) }
+                            p6AckPayloads.mutate { $0.append(ack) }
                             p6AckSem.signal()
                         }
                     }
@@ -2315,12 +2369,13 @@ struct MacLinkSelftestMain {
             try check(p6PingSem.wait(timeout: .now() + 3.0) == .success, "P6 must promote while P5 drains 64 MiB")
             try check(cli.inboundBudgetSnapshotForTesting.drainingCount == 1 && cli.inboundBudgetSnapshotForTesting.memoryBytes == 64 * 1024 * 1024, "Global inbound budget MUST keep counting draining 64 MiB (J02), got \(cli.inboundBudgetSnapshotForTesting)")
 
-            // Accept second 64 MiB on P6 -> hits 128 MiB global cap; third 1 MiB MUST be rejected (129 > 128 MiB)!
+            // Accept second 64 MiB on P6 -> hits 128 MiB global cap; third 1 MiB MUST emit `memory_budget_exceeded` cancel!
             let m64bOffer = ClipOfferPayload(transferID: UUID(), originPeerID: srvID.peerID, kind: .image, sha256: String(repeating: "1", count: 64), totalBytes: 64 * 1024 * 1024, chunkCount: 128, isConcealed: true, mimeHint: "image/png", summary: "j02-mem64b")
-            let m1Offer = ClipOfferPayload(transferID: UUID(), originPeerID: srvID.peerID, kind: .text, sha256: String(repeating: "2", count: 64), totalBytes: 1024 * 1024, chunkCount: 2, isConcealed: false, mimeHint: "text/plain", summary: "j02-over")
+            let m1ID = UUID()
+            let m1Offer = ClipOfferPayload(transferID: m1ID, originPeerID: srvID.peerID, kind: .text, sha256: String(repeating: "2", count: 64), totalBytes: 1024 * 1024, chunkCount: 2, isConcealed: false, mimeHint: "text/plain", summary: "j02-over")
             if let b = try? JSONEncoder().encode(m64bOffer) { sessP6.value?.sendEncrypted(type: .clipOffer, payload: b) }
             if let b = try? JSONEncoder().encode(m1Offer) { sessP6.value?.sendEncrypted(type: .clipOffer, payload: b) }
-            Thread.sleep(forTimeInterval: 0.15)
+            try check(p6CancelSem.wait(timeout: .now() + 3.0) == .success && p6CancelIDs.value.contains(m1ID), "Third +1 MiB Offer exceeding global 128 MiB budget MUST emit memory_budget_exceeded cancel deterministically (J02/N05)")
             try check(cli.inboundBudgetSnapshotForTesting.memoryBytes == 128 * 1024 * 1024 && cli.inboundBudgetSnapshotForTesting.totalTransferCount == 2, "Draining 64 MiB + Active 64 MiB must fill 128 MiB budget and reject +1 MiB overflow (J02), got \(cli.inboundBudgetSnapshotForTesting)")
 
             // J01: Pause clipboard cancels draining clipboard rx cleanly!
@@ -2331,19 +2386,56 @@ struct MacLinkSelftestMain {
             }
             try check(cli.inboundBudgetSnapshotForTesting.memoryBytes == 0 && cli.inboundBudgetSnapshotForTesting.totalTransferCount == 0, "Pause cancel MUST abort draining AND active clipboard inbound transfers (J01), got \(cli.inboundBudgetSnapshotForTesting)")
 
-            // J03: Corrupt chunk on draining P5 MUST route negative ACK to writable active P6 (same authenticated srvID),
-            // never to half-closed P5, and mismatched targetPeerID ACK MUST never reach P6!
+            // J03 (N05/#20d): Send a VALID Offer (`totalBytes: 1024, chunkCount: 1`), confirm it REGISTERED in
+            // `totalTransferCount`, THEN send corrupt `chunkIndex: 99` so the actual corrupt-chunk negative ACK branch runs!
             let j03DropID = UUID()
-            let j03Offer = FileDropOfferPayload(transferID: j03DropID, originPeerID: srvID.peerID, sha256: String(repeating: "3", count: 64), totalBytes: 1024, chunkCount: 2, topLevelNames: ["j03.bin"])
+            let j03Offer = FileDropOfferPayload(transferID: j03DropID, originPeerID: srvID.peerID, sha256: String(repeating: "3", count: 64), totalBytes: 1024, chunkCount: 1, topLevelNames: ["j03.bin"])
             if let ob = try? JSONEncoder().encode(j03Offer) { sessP5.value?.sendEncrypted(type: .fileDropOffer, payload: ob) }
+            let j03RegDeadline = Date().addingTimeInterval(2.0)
+            while Date() < j03RegDeadline && cli.inboundBudgetSnapshotForTesting.totalTransferCount == 0 {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            try check(cli.inboundBudgetSnapshotForTesting.totalTransferCount == 1, "J03 valid Offer must register before sending corrupt chunk (N05)")
             sessP5.value?.sendEncrypted(type: .clipChunk, payload: FrameCodec.encodeChunkPayload(transferID: j03DropID, chunkIndex: 99, data: Data([0x01])))
             try check(p6AckSem.wait(timeout: .now() + 3.0) == .success, "Negative ACK from draining P5 corrupt chunk MUST route onto writable active P6 for same peer (J03)")
-            try check(p6AckIDs.value == [j03DropID] && p5BadAckCount.value == 0, "Expected J03 ACK strictly on P6 with id \(j03DropID), got p6=\(p6AckIDs.value) p5=\(p5BadAckCount.value)")
+            let j03Ack = p6AckPayloads.value.last
+            try check(p6AckIDs.value == [j03DropID] && p5BadAckCount.value == 0 && j03Ack?.succeeded == false && (j03Ack?.errorMessage?.lowercased().contains("chunk") == true), "Expected J03 corrupt-chunk negative ACK strictly on P6, got p6=\(p6AckPayloads.value) p5=\(p5BadAckCount.value)")
             cli.sendFileDropAck(FileDropAckPayload(transferID: UUID(), succeeded: false, errorMessage: "wrong-peer"), targetPeerID: hijackID.peerID)
             Thread.sleep(forTimeInterval: 0.15)
             try check(p6AckIDs.value == [j03DropID], "Mismatched targetPeerID ACK MUST NEVER leak to P6 (J03), got \(p6AckIDs.value)")
 
-            // J01 hot revoke: Revoking srvID MUST immediately close draining P5 AND active P6!
+            // J01 pause-before-drain inheritance: pause while P6 is ACTIVE -> promote P7 -> delayed Offer on draining P6 MUST be rejected!
+            let portP7: UInt16 = 43996
+            let listenerP7 = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: portP7)!)
+            let sessP7 = LockedBox<RawV3TestPeerSession?>(nil)
+            let gotP7Sem = DispatchSemaphore(value: 0)
+            let p7PingSem = DispatchSemaphore(value: 0)
+            listenerP7.newConnectionHandler = { conn in
+                let s = RawV3TestPeerSession(conn: conn, queue: q, serverIdentity: srvID, serverKey: srvKey, pairingCode: code, holdUpgradeConfirm: true, ignorePeerHalfClose: true) { sess, frame in
+                    if frame.type == .handshakeConfirm { gotP7Sem.signal() }
+                    else if frame.type == .ping { sess.sendEncrypted(type: .pong, payload: frame.payload); p7PingSem.signal() }
+                }
+                sessP7.value = s; s.start()
+            }
+            listenerP7.start(queue: q)
+            try waitListenerReady(listenerP7)
+            defer { listenerP7.cancel(); sessP7.value?.close() }
+            guard let txID7 = cli.startUpgradeProbeForTesting(targetPeerID: srvID.peerID, host: "127.0.0.1", port: portP7) else {
+                throw TestFailure(message: "Failed to start probe P7")
+            }
+            try check(gotP7Sem.wait(timeout: .now() + 3.0) == .success, "Probe P7 confirm missing")
+            cli.cancelPendingClipboardTransfers() // Pause while P6 is STILL active!
+            sessP7.value?.sendUpgradeConfirm(upgradeID: txID7)
+            try check(p7PingSem.wait(timeout: .now() + 3.0) == .success, "P7 must promote after pause")
+            let latePauseBytes = Data("must-not-resurrect-after-pause".utf8)
+            let latePauseID = UUID()
+            let latePauseOffer = ClipOfferPayload(transferID: latePauseID, originPeerID: srvID.peerID, kind: .text, sha256: PairingCrypto.sha256Hex(latePauseBytes), totalBytes: UInt64(latePauseBytes.count), chunkCount: 1, isConcealed: false, mimeHint: "text/plain", summary: "j01-late-pause")
+            if let b = try? JSONEncoder().encode(latePauseOffer) { sessP6.value?.sendEncrypted(type: .clipOffer, payload: b) }
+            sessP6.value?.sendEncrypted(type: .clipChunk, payload: FrameCodec.encodeChunkPayload(transferID: latePauseID, chunkIndex: 0, data: latePauseBytes))
+            if let cb = try? JSONEncoder().encode(ClipCommitPayload(transferID: latePauseID, sha256: latePauseOffer.sha256)) { sessP6.value?.sendEncrypted(type: .clipCommit, payload: cb) }
+            try check(cCol.clipSem.wait(timeout: .now() + 0.35) == .timedOut, "Delayed pre-switch Offer on connection paused BEFORE retiring to drain MUST be rejected (J01)")
+
+            // J01 hot revoke: Revoking srvID MUST immediately close ALL draining connections (P5, P6) AND active P7!
             cli.updateConfig(LinkConfig(listenPort: 43983, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: portA, revokedPeerIDs: [srvID.peerID]))
             let j01RevokeDeadline = Date().addingTimeInterval(2.0)
             while Date() < j01RevokeDeadline && (cli.drainingConnectionCountForTesting > 0 || cli.activeConnectionSummary != nil) {
@@ -2401,8 +2493,11 @@ struct MacLinkSelftestMain {
                 let pb = NSPasteboard.withUniqueName()
                 defer { pb.releaseGlobally() }
 
+                // K02 fix: Isolate ClipboardEngine strictly to a dedicated per-test temp cache dir (never touch real user caches!)
+                let t22Cache = FileManager.default.temporaryDirectory.appendingPathComponent("mla-t22-cache-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: t22Cache) }
                 let policy = ConcealedPolicyState(enabled: true)
-                let engine = ClipboardEngine(localPeerID: "mac-local", settings: ClipboardSettings(), pasteboard: pb, concealedPolicy: policy)
+                let engine = ClipboardEngine(localPeerID: "mac-local", settings: ClipboardSettings(), pasteboard: pb, concealedPolicy: policy, cacheBaseDirectory: t22Cache)
                 engine.activeRemotePeerIDProvider = { currentPeer.value }
                 engine.onOutboundReady = { p, done in
                     sent.mutate { $0.append(p) }
@@ -2504,12 +2599,15 @@ struct MacLinkSelftestMain {
                 engine.replayHistoryItem(capturedJPEGHistory)
                 try check(pumpMainRunLoop(until: { pb.data(forType: .png) != nil }, timeout: 3.0), "Local JPEG replay with dualWrite=false & transcode=false MUST transcode to PNG rather than wiping pasteboard (R03)")
 
-                // E04: Local >2 MiB image cached file MUST NOT resurrect in history or leak when `clearHistory()` runs mid-flight!
+                // E04 (K02 isolated cache + deterministic completion signal):
                 let bigLocalImg = try makeSyntheticTIFF(width: 1100, height: 800, noisy: true) // >2 MiB raw TIFF
                 try check(bigLocalImg.count > 2 * 1024 * 1024, "Expected >2 MiB local TIFF for E04 test, got \(bigLocalImg.count)")
                 engine.clearHistory()
-                let imgCacheDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-                    .appendingPathComponent("MacLinkAll/ClipboardImages", isDirectory: true)
+                let imgCacheDir = t22Cache.appendingPathComponent("ClipboardImages", isDirectory: true)
+                engine.onOutboundReady = { p, done in
+                    sent.mutate { $0.append(p) }
+                    done(.sentToWire)
+                }
                 engine.settings.transcodeLargeTiffToPNG = false
                 engine.settings.wechatDualWriteEnabled = false
                 let sentCountBeforeE04 = sent.value.count
@@ -2518,14 +2616,12 @@ struct MacLinkSelftestMain {
                 e04Item.setData(bigLocalImg, forType: .tiff)
                 pb.writeObjects([e04Item])
                 engine.triggerPollTickForTesting()
-                // Wait NON-BLOCKING on MainRunLoop until `workQueue` writes the >2 MiB `local-*.tiff` file to disk,
-                // then immediately fire `clearHistory()` to deterministically hit the cross-queue race window (E04)!
                 let wroteLocal = pumpMainRunLoop(until: {
                     ((try? FileManager.default.contentsOfDirectory(atPath: imgCacheDir.path)) ?? []).contains { $0.hasPrefix("local-") }
                 }, timeout: 2.0)
                 try check(wroteLocal, "E04 setup: workQueue must write local-*.tiff before clearHistory() race trigger")
                 engine.clearHistory()
-                _ = pumpMainRunLoop(until: { sent.value.count > sentCountBeforeE04 }, timeout: 3.0)
+                try check(pumpMainRunLoop(until: { sent.value.count > sentCountBeforeE04 }, timeout: 3.0), "E04 local large image outbound callback must complete (N05)")
                 _ = pumpMainRunLoop(until: { false }, timeout: 0.25)
                 try check(engine.history.isEmpty, "E04: In-flight >2 MiB local image MUST NOT resurrect into history after clearHistory()")
                 let lingeringLocal = ((try? FileManager.default.contentsOfDirectory(atPath: imgCacheDir.path)) ?? []).filter { $0.hasPrefix("local-") }
@@ -2566,16 +2662,22 @@ struct MacLinkSelftestMain {
             defer { hCli.stop(); hSrv.stop() }
             try check(hcCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "H02 handshake failed")
 
-            // H02d (N05/#22): Real multi-threaded concurrent serialization barrier proving `setEnabled(false)` BLOCKS until `withAllowedLock` exits!
+            // H02d (N05/#22): Deterministic concurrent contention barrier proving `setEnabled(false)` truly BLOCKS inside NSLock
+            // until the holder finishes `withAllowedLock`!
             let epDirect = sharedEpoch.captureIfAllowed()!
             let enteredLockSem = DispatchSemaphore(value: 0)
+            let flipAboutToCallSem = DispatchSemaphore(value: 0)
             let lockBodyFinished = LockedBox(false)
             let flipFinishedSem = DispatchSemaphore(value: 0)
             let lockFinishedBeforeFlipReturned = LockedBox(false)
+            let flipFinishedEarly = LockedBox(false)
             DispatchQueue.global(qos: .userInitiated).async {
                 let ok = sharedEpoch.withAllowedLock(capturedEpoch: epDirect) {
                     enteredLockSem.signal()
-                    Thread.sleep(forTimeInterval: 0.12)
+                    _ = flipAboutToCallSem.wait(timeout: .now() + 2.0)
+                    // Give waiter thread time to enter NSLock wait, then verify it has NOT returned yet!
+                    Thread.sleep(forTimeInterval: 0.08)
+                    flipFinishedEarly.value = (flipFinishedSem.wait(timeout: .now()) == .success)
                     lockBodyFinished.value = true
                     return 1
                 }
@@ -2583,12 +2685,13 @@ struct MacLinkSelftestMain {
             }
             try check(enteredLockSem.wait(timeout: .now() + 2.0) == .success, "Worker thread did not enter withAllowedLock (H02)")
             DispatchQueue.global(qos: .userInitiated).async {
+                flipAboutToCallSem.signal()
                 sharedEpoch.setEnabled(false)
                 lockFinishedBeforeFlipReturned.value = lockBodyFinished.value
                 flipFinishedSem.signal()
             }
             try check(flipFinishedSem.wait(timeout: .now() + 2.0) == .success, "setEnabled(false) did not finish after withAllowedLock released (H02)")
-            try check(lockFinishedBeforeFlipReturned.value, "setEnabled(false) MUST serialize strictly behind active withAllowedLock critical section (H02d/N05)")
+            try check(!flipFinishedEarly.value && lockFinishedBeforeFlipReturned.value, "setEnabled(false) MUST block until active withAllowedLock critical section exits (H02d/N05)")
             sharedEpoch.setEnabled(true)
             var ranAfterFlip = false
             let staleLock = sharedEpoch.withAllowedLock(capturedEpoch: epDirect) { ranAfterFlip = true; return 1 }
