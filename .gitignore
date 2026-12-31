@@ -1,0 +1,32 @@
+# SwiftPM & Build artifacts
+.build/
+.swiftpm/
+build/
+dist/
+*.app/
+*.dmg
+*.pkg
+*.zip
+*.tar.gz
+*.dSYM/
+
+# Xcode (if opened locally)
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+DerivedData/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local certs & secrets (never commit)
+*.p12
+*.cer
+*.pem
+*.key
+.env
+.env.*
+secrets/
