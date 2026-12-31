@@ -791,6 +791,7 @@ public final class ClipboardEngine {
                         defer { registry.removeInFlight(actualPath) }
                         guard let self, self.settings.syncEnabled, expectedCommitRev == self.commitRevision else { return }
                         if let authCheck = self.isPeerAuthorizedProvider, !authCheck(effectiveAuthPeer) {
+                            try? FileManager.default.removeItem(at: actualDestDir)
                             return
                         }
                         let pb = self.pasteboard

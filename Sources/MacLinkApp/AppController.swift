@@ -145,7 +145,7 @@ final class AppController: ObservableObject {
         self.draftPairingCode = loaded.link.pairingCode
         self.draftManualPeerHost = loaded.link.manualPeerHost
 
-        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.11"
+        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.12"
         self.appVersionLabel = "v\(shortVer)"
 
         let identity = PeerIdentity(

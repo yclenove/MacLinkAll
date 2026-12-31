@@ -430,7 +430,7 @@ struct MenuPopoverView: View {
                                             controller.completeLegacyMigrationByRotatingCode()
                                         }
                                         .controlSize(.mini)
-                                        Button("忽略旧吊销") {
+                                        Button(controller.settings.settingsCorruptionLocked ? "忽略并重置" : "忽略旧吊销") {
                                             controller.acknowledgeAndClearLegacyMigration(forLegacyRevoked: true)
                                         }
                                         .controlSize(.mini)

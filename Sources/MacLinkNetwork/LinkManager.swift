@@ -589,6 +589,8 @@ private final class ActivePeerConnection: @unchecked Sendable {
     var isServerDraining: Bool = false
     /// E01: Write-side TCP half-close (FIN) sent; forbids any further outbound writes on this connection
     var localSendEnded: Bool = false
+    /// E01-A v0.1.12: True once the write-side TCP FIN `.contentProcessed` callback finishes (or errored)
+    var localFINCompleted: Bool = false
     /// E01: Peer sent TCP half-close (FIN); guarantees all pre-cutoff inbound bytes have been delivered
     var remoteSendEnded: Bool = false
     /// E01: Bounded grace deadline for accepting pre-switch offers arriving on a draining connection before FIN
@@ -601,6 +603,8 @@ private final class ActivePeerConnection: @unchecked Sendable {
     var acceptedConcealedDisableGen: UInt64 = 0
     /// E01 v0.1.11: Server-side upgrade probe holding transaction lock while old link TCP FIN flushes
     var awaitingServerUpgradeFIN: Bool = false
+    /// E01-B v0.1.12: ID of the half-closed `activePeer` being replaced while `awaitingServerUpgradeFIN` is true
+    var awaitingFINReplacedConnectionID: UUID? = nil
 
     var hasActiveTransfers: Bool {
         activeSmallOutbound != nil || activeLargeOutbound != nil
@@ -1036,8 +1040,8 @@ public final class LinkManager: @unchecked Sendable {
             for id in drainingClipIDs {
                 draining.incomingTransfers.removeValue(forKey: id)?.abortAndCleanup()
             }
-            // E01 v0.1.11 fix: Honor Server's bounded 3s drain window instead of closing immediately upon pause!
-            if !draining.isServerDraining && draining.remoteSendEnded && draining.incomingTransfers.isEmpty {
+            // E01 v0.1.11/v0.1.12 fix: Honor Server's bounded 3s drain window AND wait for local FIN completion before closing!
+            if !draining.isServerDraining && draining.remoteSendEnded && draining.localFINCompleted && draining.incomingTransfers.isEmpty {
                 closeDrainingConnectionLocked(id: draining.id)
             }
         }
@@ -1093,8 +1097,8 @@ public final class LinkManager: @unchecked Sendable {
             for id in drainingSecIDs {
                 draining.incomingTransfers.removeValue(forKey: id)?.abortAndCleanup()
             }
-            // E01 v0.1.11 fix: Honor Server's bounded 3s drain window instead of closing immediately!
-            if !draining.isServerDraining && draining.remoteSendEnded && draining.incomingTransfers.isEmpty {
+            // E01 v0.1.11/v0.1.12 fix: Honor Server's bounded 3s drain window AND wait for local FIN completion!
+            if !draining.isServerDraining && draining.remoteSendEnded && draining.localFINCompleted && draining.incomingTransfers.isEmpty {
                 closeDrainingConnectionLocked(id: draining.id)
             }
         }
@@ -1897,21 +1901,89 @@ public final class LinkManager: @unchecked Sendable {
         }
     }
 
-    private func activeUpgradeProbeAwaitingConfirmLocked() -> ActivePeerConnection? {
+    private func activeUpgradeProbeAwaitingConfirmLocked(excluding excludedID: UUID? = nil) -> ActivePeerConnection? {
         let currentActiveID = activePeer?.id
         return pendingByID.values.first { probe in
-            probe.isUpgradeProbe
+            probe.id != excludedID
+                && probe.isUpgradeProbe
                 && probe.awaitingUpgradeConfirmFromServer
                 && !probe.isClosed
                 && (currentActiveID == nil || probe.upgradeReplacedConnectionID == currentActiveID)
         }
     }
 
-    private func activeUpgradeAwaitingAnySideLocked() -> ActivePeerConnection? {
-        if let clientProbe = activeUpgradeProbeAwaitingConfirmLocked() {
+    private func activeUpgradeAwaitingAnySideLocked(excluding excludedID: UUID? = nil) -> ActivePeerConnection? {
+        if let clientProbe = activeUpgradeProbeAwaitingConfirmLocked(excluding: excludedID) {
             return clientProbe
         }
-        return pendingByID.values.first { $0.awaitingServerUpgradeFIN && !$0.isClosed }
+        return pendingByID.values.first {
+            $0.id != excludedID && $0.awaitingServerUpgradeFIN && !$0.isClosed
+        }
+    }
+
+    /// S2-3 v0.1.12: Remove queued fileDrop ACKs whose peer no longer has any live upgrade transaction awaiting completion.
+    private func pruneOrphanedPendingFileDropAcksLocked() {
+        guard !pendingFileDropAcksDuringUpgrade.isEmpty else { return }
+        pendingFileDropAcksDuringUpgrade.removeAll { item in
+            !pendingByID.values.contains {
+                ($0.awaitingUpgradeConfirmFromServer || $0.awaitingServerUpgradeFIN)
+                    && !$0.isClosed
+                    && $0.session?.remoteIdentity.peerID == item.peerID
+            }
+        }
+    }
+
+    /// S2-2 v0.1.12: Shared arbitration predicate verified strictly BEFORE transmitting reverse `handshakeConfirm`.
+    private func canPromoteConfirmedUpgradeLocked(
+        peerConn: ActivePeerConnection,
+        peerID: String,
+        expectedExistingID: UUID?
+    ) -> Bool {
+        guard isPeerAllowedLocked(peerID: peerID) else { return false }
+        guard activeUpgradeAwaitingAnySideLocked(excluding: peerConn.id) == nil else { return false }
+        let hasOtherPeerDrainingInbound = drainingReplacedConnections.values.contains {
+            $0.session?.remoteIdentity.peerID != peerID && !$0.incomingTransfers.isEmpty
+        }
+        guard !hasOtherPeerDrainingInbound else { return false }
+        if let active = activePeer {
+            guard let expectedExistingID,
+                  active.id == expectedExistingID,
+                  active.session?.remoteIdentity.peerID == peerID else {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// E01-B v0.1.12: When a server-side upgrade probe fails/expires while `activePeer` already sent TCP write-side FIN,
+    /// immediately retire/drop the half-closed `activePeer` so it cannot linger as a green-light zombie connection.
+    @discardableResult
+    private func retireOrDropHalfClosedReplacedActivePeerLocked(
+        replacedID: UUID,
+        reason: String,
+        forceDrop: Bool
+    ) -> Bool {
+        guard let active = activePeer, active.id == replacedID, active.localSendEnded else {
+            return false
+        }
+        let remoteAllowed = active.session.map { isPeerAllowedLocked(peerID: $0.remoteIdentity.peerID) } ?? false
+        if forceDrop || !isRunning || !networkActive || isSleeping || !remoteAllowed {
+            dropConnectionLocked(active, reason: reason)
+            return true
+        }
+        activePeer = nil
+        syncActiveSummaryLocked()
+        retireReplacedConnectionForDrainLocked(active, isServerSide: true)
+        drainAllDeferredTransfersLocked(onto: nil)
+        if shouldPreserveAuthFailedBannerLocked() {
+            notifyState(.authFailed("配对校验失败或设备未授权，请核对配对码与信任列表"))
+        } else {
+            notifyState(.listening)
+        }
+        let delay = backoffSteps[min(reconnectBackoffIndex, backoffSteps.count - 1)]
+        reconnectBackoffIndex = min(reconnectBackoffIndex + 1, backoffSteps.count - 1)
+        scheduleReconnectAttemptLocked(delay: delay)
+        return true
     }
 
     private func hasPendingOutboundDialLocked() -> Bool {
@@ -2198,19 +2270,25 @@ public final class LinkManager: @unchecked Sendable {
             }
             if isComplete {
                 peerConn.remoteSendEnded = true
-                if drainingReplacedConnections[peerConn.id]?.isServerDraining == true {
-                    // E01 fix: Client sent write-side FIN while Server may still have unACKed pre-switch bytes in flight.
-                    // Abort incomplete inbound transfers, stop reading, and let the bounded drain timer close gracefully
-                    // instead of calling `NWConnection.cancel()` (which emits TCP RST)!
+                if let draining = drainingReplacedConnections[peerConn.id] {
+                    // E01 / E01-A fix: Abort incomplete inbound transfers immediately when remote FIN arrives;
+                    // keep server-side draining connections open until bounded timer, and keep client-side draining
+                    // connections open until our own write-side FIN `.contentProcessed` finishes (no premature TCP RST)!
                     for (_, rx) in peerConn.incomingTransfers { rx.abortAndCleanup() }
                     peerConn.incomingTransfers.removeAll()
+                    if !draining.isServerDraining && draining.localFINCompleted {
+                        closeDrainingConnectionLocked(id: draining.id)
+                    }
                     return
                 }
-                // E01 v0.1.11 fix: If old link FIN arrives on Client before P's reverse confirm, explicitly send our
-                // write-side FIN first inside a brief drain rather than silently calling `cancel()` directly!
+                // E01-A v0.1.12 fix: If old link FIN arrives on Client before P's reverse confirm, abort
+                // incomplete inbound transfers and retire into `drainingReplacedConnections` (strong ref + 3s timer)
+                // so our write-side FIN flushes and `connection.cancel()` is guaranteed to execute.
                 if activePeer?.id == peerConn.id,
                    let liveProbe = activeUpgradeProbeAwaitingConfirmLocked(),
                    liveProbe.upgradeReplacedConnectionID == peerConn.id {
+                    for (_, rx) in peerConn.incomingTransfers { rx.abortAndCleanup() }
+                    peerConn.incomingTransfers.removeAll()
                     activePeer = nil
                     syncActiveSummaryLocked()
                     retireReplacedConnectionForDrainLocked(peerConn, isServerSide: false)
@@ -2340,6 +2418,7 @@ public final class LinkManager: @unchecked Sendable {
         _ peerConn: ActivePeerConnection,
         confirmedUpgradeExistingID: UUID?
     ) -> Bool {
+        let wasUpgradeWaiter = peerConn.isUpgradeProbe || peerConn.awaitingUpgradeConfirmFromServer || peerConn.awaitingServerUpgradeFIN
         pendingByID.removeValue(forKey: peerConn.id)
         pendingTargetKeys.remove(peerConn.targetKey)
         updateInterfaceMetadataLocked(for: peerConn)
@@ -2350,6 +2429,7 @@ public final class LinkManager: @unchecked Sendable {
             peerConn.connection.stateUpdateHandler = nil
             peerConn.connection.viabilityUpdateHandler = nil
             peerConn.connection.cancel()
+            if wasUpgradeWaiter { pruneOrphanedPendingFileDropAcksLocked() }
             if let txID = peerConn.upgradeTransactionID {
                 drainDeferredTransfersLocked(forTransactionID: txID, onto: activePeer)
             }
@@ -2366,6 +2446,7 @@ public final class LinkManager: @unchecked Sendable {
             peerConn.connection.stateUpdateHandler = nil
             peerConn.connection.viabilityUpdateHandler = nil
             peerConn.connection.cancel()
+            if wasUpgradeWaiter { pruneOrphanedPendingFileDropAcksLocked() }
             return false
         }
 
@@ -2378,6 +2459,7 @@ public final class LinkManager: @unchecked Sendable {
             peerConn.connection.stateUpdateHandler = nil
             peerConn.connection.viabilityUpdateHandler = nil
             peerConn.connection.cancel()
+            if wasUpgradeWaiter { pruneOrphanedPendingFileDropAcksLocked() }
             return false
         }
 
@@ -2394,6 +2476,7 @@ public final class LinkManager: @unchecked Sendable {
                     peerConn.connection.stateUpdateHandler = nil
                     peerConn.connection.viabilityUpdateHandler = nil
                     peerConn.connection.cancel()
+                    if wasUpgradeWaiter { pruneOrphanedPendingFileDropAcksLocked() }
                     if let txID = peerConn.upgradeTransactionID {
                         drainDeferredTransfersLocked(forTransactionID: txID, onto: activePeer)
                     }
@@ -2457,13 +2540,15 @@ public final class LinkManager: @unchecked Sendable {
         reconnectBackoffIndex = 0
         syncActiveSummaryLocked()
         notifyActiveStateLocked(peerConn)
-        // J03 v0.1.11 fix: Flush any ACKs queued during the microsecond FIN/promotion gap strictly to the matching authenticated peer!
+        // J03 v0.1.11/v0.1.12 fix: Flush any ACKs queued during the microsecond FIN/promotion gap strictly to the matching authenticated peer,
+        // then prune any orphaned ACKs that no longer have a live upgrading connection!
         if !pendingFileDropAcksDuringUpgrade.isEmpty {
-            let queued = pendingFileDropAcksDuringUpgrade
-            pendingFileDropAcksDuringUpgrade.removeAll()
-            for item in queued where item.peerID == newRemote {
+            let matching = pendingFileDropAcksDuringUpgrade.filter { $0.peerID == newRemote }
+            pendingFileDropAcksDuringUpgrade.removeAll { $0.peerID == newRemote }
+            for item in matching {
                 sendFileDropAckLocked(item.ack, toPeerID: item.peerID)
             }
+            pruneOrphanedPendingFileDropAcksLocked()
         }
         // F07 fix: Drain deferred transfers owned by this promoted upgrade transaction (Gap A & normal upgrade)!
         if let txID = peerConn.upgradeTransactionID {
@@ -2499,20 +2584,26 @@ public final class LinkManager: @unchecked Sendable {
                 let existing = activePeer
                 let canAcceptUpgrade: Bool
                 let expectedExistingID: UUID?
+                let noOtherUpgradeAwaiting = (activeUpgradeAwaitingAnySideLocked(excluding: peerConn.id) == nil)
+                let noOtherPeerDrainingInbound = !drainingReplacedConnections.values.contains {
+                    $0.session?.remoteIdentity.peerID != confirm.peerID && !$0.incomingTransfers.isEmpty
+                }
                 if let existing, existing.id != peerConn.id {
                     updateInterfaceMetadataLocked(for: peerConn)
-                    // F07 + E01: Only accept upgrade if existing is same peer, completely idle (including queued control frames),
-                    // no other server FIN wait is active, and new link is strictly better!
+                    // F07 + E01 + S2-2: Only accept upgrade if existing is same peer, completely idle (including queued control frames),
+                    // no other upgrade transaction is awaiting confirm/FIN, no other peer drains inbound transfers, and new link is strictly better!
                     canAcceptUpgrade = (!existing.hasActiveTransfers)
                         && !existing.controlSendInFlight
                         && existing.controlSendQueue.isEmpty
                         && !existing.localSendEnded
-                        && !pendingByID.values.contains(where: { $0.awaitingServerUpgradeFIN })
+                        && noOtherUpgradeAwaiting
+                        && noOtherPeerDrainingInbound
                         && (existing.session?.remoteIdentity.peerID == confirm.peerID)
                         && (peerConn.linkTier < existing.linkTier)
                     expectedExistingID = existing.id
                 } else {
-                    canAcceptUpgrade = true
+                    // S2-2 v0.1.12 fix: Verify arbitration invariants BEFORE sending reverse confirm even when `activePeer == nil`!
+                    canAcceptUpgrade = noOtherUpgradeAwaiting && noOtherPeerDrainingInbound
                     expectedExistingID = nil
                 }
                 guard canAcceptUpgrade else {
@@ -2522,6 +2613,7 @@ public final class LinkManager: @unchecked Sendable {
                     peerConn.connection.cancel()
                     pendingByID.removeValue(forKey: peerConn.id)
                     pendingTargetKeys.remove(peerConn.targetKey)
+                    pruneOrphanedPendingFileDropAcksLocked()
                     return
                 }
                 let ackConfirm = HandshakeConfirmPayload(
@@ -2533,24 +2625,38 @@ public final class LinkManager: @unchecked Sendable {
                 let ackFrame = WireFrame(type: .handshakeConfirm, hlc: clock.tick(), payload: ackBytes)
                 let wire = try FrameCodec.encodeWirePacket(body: try session.encrypt(ackFrame))
                 if let existing, existing.id == expectedExistingID {
-                    // E01 v0.1.11 fix: Hold explicit transaction lock (`awaitingServerUpgradeFIN = true`) AND keep
-                    // `handshakeDeadlineTimer` running while TCP write-side FIN flushes on `existing`.
-                    // On FIN error OR unexpected replacement of `existing`, abort `peerConn` instead of confirming!
+                    // E01-B + S2-2 v0.1.12 fix: Hold explicit transaction lock (`awaitingServerUpgradeFIN = true`),
+                    // record `awaitingFINReplacedConnectionID` so probe failure/timeout never leaves a zombie half-closed `activePeer`,
+                    // and re-verify arbitration invariants strictly BEFORE transmitting reverse `handshakeConfirm`.
+                    let origExistingID = existing.id
                     peerConn.awaitingServerUpgradeFIN = true
+                    peerConn.awaitingFINReplacedConnectionID = origExistingID
                     sendHalfCloseFINLocked(on: existing) { [weak self, weak peerConn, weak existing] finError in
                         guard let self, let peerConn else { return }
+                        let replacedID = peerConn.awaitingFINReplacedConnectionID ?? origExistingID
                         peerConn.awaitingServerUpgradeFIN = false
+                        peerConn.awaitingFINReplacedConnectionID = nil
                         if let finError {
                             if let existing {
                                 self.dropConnectionLocked(existing, reason: "旧链路半关闭失败: \(finError.localizedDescription)")
+                            } else {
+                                self.retireOrDropHalfClosedReplacedActivePeerLocked(
+                                    replacedID: replacedID,
+                                    reason: "旧链路半关闭失败: \(finError.localizedDescription)",
+                                    forceDrop: true
+                                )
                             }
                             self.dropConnectionLocked(peerConn, reason: "旧链路半关闭失败: \(finError.localizedDescription)")
                             return
                         }
                         guard self.isRunning, self.networkActive, !self.isSleeping,
                               !peerConn.isClosed, self.pendingByID[peerConn.id] != nil,
-                              self.isPeerAllowedLocked(peerID: confirm.peerID),
-                              (self.activePeer?.id == expectedExistingID || self.activePeer == nil) else {
+                              self.canPromoteConfirmedUpgradeLocked(peerConn: peerConn, peerID: confirm.peerID, expectedExistingID: expectedExistingID) else {
+                            self.retireOrDropHalfClosedReplacedActivePeerLocked(
+                                replacedID: replacedID,
+                                reason: "升级事务已过期或被替代",
+                                forceDrop: !self.isPeerAllowedLocked(peerID: confirm.peerID)
+                            )
                             self.dropConnectionLocked(peerConn, reason: "升级事务已过期或被替代")
                             return
                         }
@@ -2562,6 +2668,10 @@ public final class LinkManager: @unchecked Sendable {
                         _ = self.promoteToActivePeerLocked(peerConn, confirmedUpgradeExistingID: currentExistingID)
                     }
                 } else {
+                    guard canPromoteConfirmedUpgradeLocked(peerConn: peerConn, peerID: confirm.peerID, expectedExistingID: expectedExistingID) else {
+                        dropConnectionLocked(peerConn, reason: "升级事务冲突")
+                        return
+                    }
                     peerConn.handshakeCompleted = true
                     peerConn.handshakeDeadlineTimer?.cancel()
                     peerConn.handshakeDeadlineTimer = nil
@@ -3307,7 +3417,12 @@ public final class LinkManager: @unchecked Sendable {
 
     private func sendHalfCloseFINLocked(on peerConn: ActivePeerConnection, completion: (@Sendable (NWError?) -> Void)? = nil) {
         guard !peerConn.isClosed, !peerConn.localSendEnded else {
-            completion?(peerConn.isClosed ? .posix(.ECONNRESET) : nil)
+            if peerConn.isClosed {
+                peerConn.localFINCompleted = true
+                completion?(.posix(.ECONNRESET))
+            } else {
+                completion?(nil)
+            }
             return
         }
         peerConn.localSendEnded = true
@@ -3316,8 +3431,9 @@ public final class LinkManager: @unchecked Sendable {
             content: nil,
             contentContext: .finalMessage,
             isComplete: true,
-            completion: .contentProcessed { [weak self] error in
+            completion: .contentProcessed { [weak self, weak peerConn] error in
                 guard let self, self.generation == connGen else { return }
+                peerConn?.localFINCompleted = true
                 completion?(error)
             }
         )
@@ -3473,6 +3589,31 @@ public final class LinkManager: @unchecked Sendable {
         }
     }
 
+    /// Test helper (E01-B + S2-3): simulates a server-side upgrade probe failing while `activePeer` is already half-closed
+    /// (`localSendEnded == true`), and verifies a queued `fileDropAck` during `awaitingServerUpgradeFIN` is pruned on failure.
+    public func simulateServerUpgradeProbeFailureDuringFINForTesting() -> (queuedBefore: Int, queuedAfter: Int, activeCleared: Bool)? {
+        queue.sync {
+            guard let existing = activePeer, existing.handshakeCompleted, !existing.isClosed,
+                  let peerID = existing.session?.remoteIdentity.peerID else { return nil }
+            let fakeConn = NWConnection(to: .hostPort(host: "127.0.0.1", port: 1), using: .tcp)
+            let probe = ActivePeerConnection(
+                connection: fakeConn,
+                role: .server,
+                generation: generation,
+                targetKey: "test-server-fin-probe:\(UUID().uuidString)"
+            )
+            probe.session = existing.session
+            probe.awaitingServerUpgradeFIN = true
+            probe.awaitingFINReplacedConnectionID = existing.id
+            pendingByID[probe.id] = probe
+            existing.localSendEnded = true
+            sendFileDropAckLocked(FileDropAckPayload(transferID: UUID(), succeeded: true, savedPath: "/tmp/orphan-ack"), toPeerID: peerID)
+            let queuedBefore = pendingFileDropAcksDuringUpgrade.count
+            dropConnectionLocked(probe, reason: "simulated_server_probe_timeout")
+            return (queuedBefore, pendingFileDropAcksDuringUpgrade.count, activePeer == nil)
+        }
+    }
+
     /// Test helper (F06): exposes `readyDirectoryBytes()` for deterministic fail-closed unit testing.
     public func readyDirectoryBytesForTesting() -> UInt64? {
         readyDirectoryBytes()
@@ -3501,23 +3642,16 @@ public final class LinkManager: @unchecked Sendable {
 
     private func retireReplacedConnectionForDrainLocked(_ oldConn: ActivePeerConnection, isServerSide: Bool) {
         oldConn.cleanupOutboundTransfersOnly()
-        // E01 fix: Enforce TCP write-side cutoff (FIN) in BOTH directions once retired so neither peer can emit
-        // post-switch frames on the old link, while keeping the receive direction open to drain pre-FIN messages!
-        if !isServerSide && oldConn.remoteSendEnded && oldConn.incomingTransfers.isEmpty {
-            sendHalfCloseFINLocked(on: oldConn) { [weak oldConn] _ in
-                guard let oldConn else { return }
-                oldConn.cleanupAllTransfers()
-                oldConn.connection.stateUpdateHandler = nil
-                oldConn.connection.viabilityUpdateHandler = nil
-                oldConn.connection.cancel()
-            }
-            return
+        // If remote already sent FIN before retiring, no further inbound bytes can arrive — abort stale inbound transfers immediately.
+        if oldConn.remoteSendEnded && !oldConn.incomingTransfers.isEmpty {
+            for (_, rx) in oldConn.incomingTransfers { rx.abortAndCleanup() }
+            oldConn.incomingTransfers.removeAll()
         }
-        sendHalfCloseFINLocked(on: oldConn)
         // Bound draining pool (max 4 entries) so repeated upgrades can never accumulate sockets
         while drainingReplacedConnections.count >= 4, let oldestID = drainingReplacedConnections.keys.first {
             closeDrainingConnectionLocked(id: oldestID)
         }
+        let connID = oldConn.id
         oldConn.isServerDraining = isServerSide
         // J01 v0.1.11 fix: Inherit pause / concealed-disable events that happened while `oldConn` was still active!
         if oldConn.acceptedPauseGen != clipboardPauseGeneration {
@@ -3527,16 +3661,33 @@ public final class LinkManager: @unchecked Sendable {
             oldConn.rejectConcealedDuringDrain = true
         }
         oldConn.drainOfferCutoffAt = Date().addingTimeInterval(3.0)
-        drainingReplacedConnections[oldConn.id] = oldConn
-        let drainTimeout: TimeInterval = isServerSide ? 3.0 : 10.0
+        // E01-A v0.1.12 fix: ALWAYS register `oldConn` strongly inside `drainingReplacedConnections` with a bounded timer
+        // so `teardownNetworkComponentsLocked()` tracks it and `.contentProcessed` closes it deterministically (no orphan `[weak oldConn]`).
+        drainingReplacedConnections[connID] = oldConn
+        let isFastClientDrain = (!isServerSide && oldConn.remoteSendEnded && oldConn.incomingTransfers.isEmpty)
+        let drainTimeout: TimeInterval = (isServerSide || isFastClientDrain) ? 3.0 : 10.0
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + drainTimeout)
-        let connID = oldConn.id
         timer.setEventHandler { [weak self] in
             self?.closeDrainingConnectionLocked(id: connID)
         }
         drainingCleanupTimers[connID] = timer
         timer.resume()
+
+        // Enforce TCP write-side cutoff (FIN) in BOTH directions once retired; on client side, close immediately once
+        // FIN completes if remote FIN has already arrived and no inbound transfers remain (or on any FIN send error).
+        sendHalfCloseFINLocked(on: oldConn) { [weak self] error in
+            guard let self else { return }
+            if error != nil {
+                self.closeDrainingConnectionLocked(id: connID)
+                return
+            }
+            if !isServerSide,
+               let draining = self.drainingReplacedConnections[connID],
+               draining.remoteSendEnded && draining.incomingTransfers.isEmpty {
+                self.closeDrainingConnectionLocked(id: connID)
+            }
+        }
     }
 
     private func closeDrainingConnectionLocked(id: UUID) {
@@ -3562,13 +3713,21 @@ public final class LinkManager: @unchecked Sendable {
         }
         let wasPendingUnfinishedOutbound = (!peerConn.handshakeCompleted && !peerConn.isUpgradeProbe && !peerConn.targetKey.hasPrefix("inbound:"))
         let wasUpgradeProbe = peerConn.isUpgradeProbe
+        let wasUpgradeWaiter = peerConn.isUpgradeProbe || peerConn.awaitingServerUpgradeFIN || peerConn.awaitingUpgradeConfirmFromServer
+        let replacedHalfClosedID = peerConn.awaitingFINReplacedConnectionID
         peerConn.awaitingServerUpgradeFIN = false
+        peerConn.awaitingFINReplacedConnectionID = nil
         pendingByID.removeValue(forKey: peerConn.id)
         pendingTargetKeys.remove(peerConn.targetKey)
         peerConn.cleanupAllTransfers()
         peerConn.connection.stateUpdateHandler = nil
         peerConn.connection.viabilityUpdateHandler = nil
         peerConn.connection.cancel()
+
+        // S2-3 v0.1.12 fix: Clean up orphaned `pendingFileDropAcksDuringUpgrade` when an upgrading connection fails or is dropped!
+        if wasUpgradeWaiter {
+            pruneOrphanedPendingFileDropAcksLocked()
+        }
 
         // F13 fix: put pre-handshake EOF/reset/timeout outbound candidate into cooldown so healthy peers are dialed immediately
         // (15s for multi-candidate Bonjour failover; 3s for manual direct target so a booting peer still reconnects promptly!).
@@ -3612,6 +3771,13 @@ public final class LinkManager: @unchecked Sendable {
             } else {
                 notifyState(.idle)
             }
+        } else if let replacedHalfClosedID,
+                  retireOrDropHalfClosedReplacedActivePeerLocked(
+                      replacedID: replacedHalfClosedID,
+                      reason: reason ?? "升级事务失败且旧链路已半关闭",
+                      forceDrop: false
+                  ) {
+            return
         } else if isRunning && networkActive && !isSleeping && activePeer == nil && !hasPendingOutboundDialLocked() {
             if !shouldPreserveAuthFailedBannerLocked() {
                 notifyState(.listening)

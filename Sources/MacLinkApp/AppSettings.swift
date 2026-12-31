@@ -114,13 +114,18 @@ struct AppSettings: Codable, Equatable {
         pairingCodeReloadNeeded: Bool
     ) {
         var loaded: AppSettings
-        let rawStoredData = UserDefaults.standard.data(forKey: storageKey)
-        if let data = rawStoredData {
+        if let rawStoredValue = UserDefaults.standard.object(forKey: storageKey) {
             do {
+                guard let data = rawStoredValue as? Data else {
+                    throw DecodingError.typeMismatch(
+                        Data.self,
+                        DecodingError.Context(codingPath: [], debugDescription: "Stored settings value is not Data")
+                    )
+                }
                 loaded = try JSONDecoder().decode(AppSettings.self, from: data)
             } catch {
-                // N01 v0.1.11 fix: Existing configuration exists but failed strict decoding!
-                // NEVER fall back to open defaults with the old Keychain pairing code and NEVER overwrite raw bytes!
+                // N01 v0.1.11/v0.1.12 fix: Existing configuration exists (even non-Data plist value!) but failed strict decoding!
+                // NEVER fall back to open defaults with the old Keychain pairing code and NEVER overwrite raw value!
                 var locked = defaultSettings()
                 locked.link.pairingCode = ""
                 locked.link.requireTrustedPeersOnly = true

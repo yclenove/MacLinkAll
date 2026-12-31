@@ -313,6 +313,7 @@ private final class RawV3TestPeerSession: @unchecked Sendable {
     var session: EncryptedSession?
     let onEncryptedFrame: @Sendable (RawV3TestPeerSession, WireFrame) -> Void
     let onClosed: (@Sendable () -> Void)?
+    let onPeerHalfClose: (@Sendable () -> Void)?
     private let queue: DispatchQueue
     private let serverIdentity: PeerIdentity
     private let serverKey: Curve25519.Signing.PrivateKey
@@ -334,7 +335,8 @@ private final class RawV3TestPeerSession: @unchecked Sendable {
         sendPingInsteadOfUpgradeConfirm: Bool = false,
         ignorePeerHalfClose: Bool = false,
         onEncryptedFrame: @escaping @Sendable (RawV3TestPeerSession, WireFrame) -> Void,
-        onClosed: (@Sendable () -> Void)? = nil
+        onClosed: (@Sendable () -> Void)? = nil,
+        onPeerHalfClose: (@Sendable () -> Void)? = nil
     ) {
         self.conn = conn
         self.queue = queue
@@ -346,6 +348,7 @@ private final class RawV3TestPeerSession: @unchecked Sendable {
         self.ignorePeerHalfClose = ignorePeerHalfClose
         self.onEncryptedFrame = onEncryptedFrame
         self.onClosed = onClosed
+        self.onPeerHalfClose = onPeerHalfClose
     }
 
     var isClosedFlag: Bool {
@@ -412,6 +415,9 @@ private final class RawV3TestPeerSession: @unchecked Sendable {
                 }
             }
             if isComplete || err != nil {
+                if isComplete && err == nil {
+                    self.onPeerHalfClose?()
+                }
                 if err != nil || !self.ignorePeerHalfClose {
                     self.close()
                     self.onClosed?()
@@ -989,7 +995,7 @@ struct MacLinkSelftestMain {
             let k01Leftovers = try fm.contentsOfDirectory(atPath: k01Parent.path)
             try check(k01Leftovers.isEmpty, "K01 staging rollback must leave ZERO directories, found \(k01Leftovers)")
 
-            // H01: Restrictive 0o000 child directory cleans up cleanly via verified FD (`O_EVTONLY` + `fchmod`) with zero `fchmodat`!
+            // H01: Restrictive 0o000 child directory retains 0o700 in staging & applies exact mode post-publish via held verified FD + `fchmod` (zero `fchmodat` / `O_EVTONLY`)!
             var h01Arch = Data(MacLinkConstants.archiveMagic)
             var h01Cnt = UInt32(2).bigEndian
             withUnsafeBytes(of: &h01Cnt) { h01Arch.append(contentsOf: $0) }
@@ -1021,7 +1027,7 @@ struct MacLinkSelftestMain {
                 _ = try DirectoryArchive.unpackFromFileWithRoot(archiveURL: h01File, to: h01Parent.appendingPathComponent("out"))
             } catch MacLinkError.unsafeArchivePath { h01Rejected = true }
             try check(h01Rejected, "H01 unsafe archive must fail cleanly")
-            let h01Leftovers = (try? fm.contentsOfDirectory(atPath: h01Parent.path)) ?? []
+            let h01Leftovers = try fm.contentsOfDirectory(atPath: h01Parent.path)
             try check(h01Leftovers.isEmpty, "H01 rollback must remove staging dir including 0o000 subdir via verified FD (no fchmodat), found \(h01Leftovers)")
             // Also verify 0o000 directory restored by post-order DFS cleans up if publish fails (simulate target dir as file? No, rename handles EEXIST; test via unpack succeeding + 0o000 mode + chmod back to clean tmp!)
             var h01OKArch = Data(MacLinkConstants.archiveMagic)
@@ -2442,6 +2448,113 @@ struct MacLinkSelftestMain {
                 Thread.sleep(forTimeInterval: 0.01)
             }
             try check(cli.drainingConnectionCountForTesting == 0 && cli.activeConnectionSummary == nil, "Hot revocation MUST immediately close draining AND active connections (J01)")
+
+            // 20e (E01-A / S2-5): Client receives explicit TCP FIN on old link BEFORE P8's reverse confirm!
+            // Verify client retains oldConn in `drainingReplacedConnections` long enough to emit write-side FIN back,
+            // closes draining cleanly down to 0, preserves deferred transfer, and delivers it once P8 confirms!
+            let portA8: UInt16 = 44010
+            let portP8: UInt16 = 44011
+            let listenerA8 = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: portA8)!)
+            let listenerP8 = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: portP8)!)
+            let sessA8 = LockedBox<RawV3TestPeerSession?>(nil)
+            let sessP8 = LockedBox<RawV3TestPeerSession?>(nil)
+            let a8PeerHalfClosedSem = DispatchSemaphore(value: 0)
+            let gotP8ConfirmSem = DispatchSemaphore(value: 0)
+            let gotT8Sem = DispatchSemaphore(value: 0)
+            let t8Chunks = LockedBox(Data())
+            let t8Text = LockedBox<String?>(nil)
+            let t8ExpectedID = LockedBox<UUID?>(nil)
+            listenerA8.newConnectionHandler = { conn in
+                let s = RawV3TestPeerSession(
+                    conn: conn,
+                    queue: q,
+                    serverIdentity: srvID,
+                    serverKey: srvKey,
+                    pairingCode: code,
+                    ignorePeerHalfClose: true,
+                    onEncryptedFrame: { sess, frame in
+                        if frame.type == .ping { sess.sendEncrypted(type: .pong, payload: frame.payload) }
+                    },
+                    onPeerHalfClose: { a8PeerHalfClosedSem.signal() }
+                )
+                sessA8.value = s; s.start()
+            }
+            listenerP8.newConnectionHandler = { conn in
+                let s = RawV3TestPeerSession(conn: conn, queue: q, serverIdentity: srvID, serverKey: srvKey, pairingCode: code, holdUpgradeConfirm: true, ignorePeerHalfClose: true) { sess, frame in
+                    if frame.type == .handshakeConfirm { gotP8ConfirmSem.signal() }
+                    else if frame.type == .ping { sess.sendEncrypted(type: .pong, payload: frame.payload) }
+                    else if frame.type == .clipOffer {
+                        if let off = try? JSONDecoder().decode(ClipOfferPayload.self, from: frame.payload) {
+                            t8ExpectedID.value = off.transferID
+                            t8Chunks.value = Data()
+                        }
+                    } else if frame.type == .clipChunk {
+                        if let (tid, _, d) = try? FrameCodec.decodeChunkPayload(frame.payload), tid == t8ExpectedID.value {
+                            t8Chunks.mutate { $0.append(d) }
+                        }
+                    } else if frame.type == .clipCommit {
+                        t8Text.value = String(data: t8Chunks.value, encoding: .utf8)
+                        gotT8Sem.signal()
+                    }
+                }
+                sessP8.value = s; s.start()
+            }
+            listenerA8.start(queue: q); listenerP8.start(queue: q)
+            try waitListenerReady(listenerA8); try waitListenerReady(listenerP8)
+            defer { listenerA8.cancel(); listenerP8.cancel(); sessA8.value?.close(); sessP8.value?.close() }
+
+            let cli8 = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: 44012, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: portA8), deviceSigningKey: cliKey, enableBonjour: false)
+            let c8Col = SyncCollector()
+            cli8.delegate = c8Col
+            cli8.start()
+            defer { cli8.stop() }
+            try check(c8Col.connectedSem.wait(timeout: .now() + 5.0) == .success, "20e initial A8 connect failed")
+            guard let txID8 = cli8.startUpgradeProbeForTesting(targetPeerID: srvID.peerID, host: "127.0.0.1", port: portP8) else {
+                throw TestFailure(message: "Failed to start probe P8")
+            }
+            try check(gotP8ConfirmSem.wait(timeout: .now() + 3.0) == .success, "Probe P8 confirm missing")
+            let t8Payload = Data("fin-before-reverse-confirm-ok".utf8)
+            cli8.sendClipboard(
+                offer: ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .text, sha256: PairingCrypto.sha256Hex(t8Payload), totalBytes: UInt64(t8Payload.count), chunkCount: 1, isConcealed: false, mimeHint: "text/plain", summary: "e01a-fin-first"),
+                source: .inline(t8Payload),
+                expectedPeerID: srvID.peerID
+            )
+            let t8DefDeadline = Date().addingTimeInterval(2.0)
+            while Date() < t8DefDeadline && cli8.transferCountersSnapshot.deferredOutbound == 0 {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            try check(cli8.transferCountersSnapshot.deferredOutbound == 1, "20e transfer T8 must be deferred under P8")
+
+            // Send explicit TCP half-close FIN on old link A8 BEFORE P8's reverse confirm!
+            sessA8.value?.sendHalfClose()
+            try check(a8PeerHalfClosedSem.wait(timeout: .now() + 3.0) == .success, "Client MUST stay strongly retained in draining pool and emit write-side FIN on A8 after remote FIN (E01-A/S2-5)")
+            let drain8Deadline = Date().addingTimeInterval(2.0)
+            while Date() < drain8Deadline && (cli8.drainingConnectionCountForTesting > 0 || cli8.activeConnectionSummary != nil) {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            try check(cli8.activeConnectionSummary == nil && cli8.drainingConnectionCountForTesting == 0, "Client fast FIN drain MUST close cleanly to 0 without leaking (E01-A)")
+            try check(cli8.transferCountersSnapshot.deferredOutbound == 1, "Deferred T8 must survive old-link FIN before P8 confirm (E01-A)")
+            sessP8.value?.sendUpgradeConfirm(upgradeID: txID8)
+            try check(gotT8Sem.wait(timeout: .now() + 3.0) == .success && t8Text.value == "fin-before-reverse-confirm-ok", "P8 MUST promote and deliver T8 after old-link FIN (E01-A/S2-5)")
+
+            // 20f (E01-B / S2-3): Server upgrade probe fails while `activePeer` already sent FIN -> MUST NOT leave green-light zombie `activePeer`, AND MUST prune orphan queued ACK!
+            let portSrvB: UInt16 = 44013
+            let (srvBID, srvBKey) = makeCryptoIdentity(name: "SrvB")
+            let (cliBID, cliBKey) = makeCryptoIdentity(name: "CliB")
+            let srvB = LinkManager(localIdentity: srvBID, config: LinkConfig(listenPort: portSrvB, pairingCode: code), deviceSigningKey: srvBKey, enableBonjour: false)
+            let cliB = LinkManager(localIdentity: cliBID, config: LinkConfig(listenPort: 44014, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: portSrvB), deviceSigningKey: cliBKey, enableBonjour: false)
+            let sbCol = SyncCollector(); let cbCol = SyncCollector()
+            srvB.delegate = sbCol; cliB.delegate = cbCol
+            srvB.start(); Thread.sleep(forTimeInterval: 0.15); cliB.start()
+            defer { cliB.stop(); srvB.stop() }
+            try check(sbCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "20f server connect failed")
+            guard let sim = srvB.simulateServerUpgradeProbeFailureDuringFINForTesting() else {
+                throw TestFailure(message: "20f simulateServerUpgradeProbeFailureDuringFINForTesting returned nil")
+            }
+            try check(sim.queuedBefore == 1 && sim.queuedAfter == 0, "S2-3 failing server upgrade probe MUST prune orphaned queued fileDrop ACK, got \(sim)")
+            try check(sim.activeCleared && srvB.activeConnectionSummary == nil, "E01-B half-closed activePeer MUST NOT remain active after server upgrade probe fails")
+            let sawListening = sbCol.states.contains { if case .listening = $0 { return true }; return false }
+            try check(sawListening, "E01-B server must transition state to .listening after retiring half-closed activePeer, states=\(sbCol.states)")
         }
 
         // 21. N01 + N08: Legacy non-`pk-` authorization migration gate & zero-friction default upgrade!
@@ -2622,10 +2735,91 @@ struct MacLinkSelftestMain {
                 try check(wroteLocal, "E04 setup: workQueue must write local-*.tiff before clearHistory() race trigger")
                 engine.clearHistory()
                 try check(pumpMainRunLoop(until: { sent.value.count > sentCountBeforeE04 }, timeout: 3.0), "E04 local large image outbound callback must complete (N05)")
-                _ = pumpMainRunLoop(until: { false }, timeout: 0.25)
+                // Deterministic MainActor barrier ensuring any queued `recordHistory` Task already ran before assertions
+                let localBarrierDone = LockedBox(false)
+                Task { @MainActor in localBarrierDone.value = true }
+                try check(pumpMainRunLoop(until: { localBarrierDone.value }, timeout: 1.0), "E04 MainActor barrier failed")
                 try check(engine.history.isEmpty, "E04: In-flight >2 MiB local image MUST NOT resurrect into history after clearHistory()")
-                let lingeringLocal = ((try? FileManager.default.contentsOfDirectory(atPath: imgCacheDir.path)) ?? []).filter { $0.hasPrefix("local-") }
+                let lingeringLocal = (try FileManager.default.contentsOfDirectory(atPath: imgCacheDir.path)).filter { $0.hasPrefix("local-") }
                 try check(lingeringLocal.isEmpty, "E04: No orphaned local-*.tiff cache files may survive clearHistory(), found \(lingeringLocal)")
+
+                // E04 remote image + clearHistoryRevision: enable dual-write so workQueue stages `clip-*.tiff`,
+                // fire `clearHistory()` mid-flight, wait deterministically on `onPayloadConsumed` (runs inside MainActor defer!),
+                // and verify the remote image does NOT resurrect into history!
+                engine.settings.wechatDualWriteEnabled = true
+                let remoteE04ID = UUID()
+                let remoteImgOffer = ClipOfferPayload(
+                    transferID: remoteE04ID,
+                    originPeerID: "mac-B",
+                    kind: .image,
+                    sha256: PairingCrypto.sha256Hex(bigLocalImg),
+                    totalBytes: UInt64(bigLocalImg.count),
+                    chunkCount: 1,
+                    isConcealed: false,
+                    mimeHint: "image/tiff",
+                    summary: "e04-remote-img"
+                )
+                let remoteE04Done = LockedBox(false)
+                engine.applyRemoteTransfer(
+                    offer: remoteImgOffer,
+                    hlc: HLCStamp(timestampMs: 99999999, counter: 1),
+                    payload: .inline(bigLocalImg)
+                ) {
+                    remoteE04Done.value = true
+                }
+                let wroteRemote = pumpMainRunLoop(until: {
+                    ((try? FileManager.default.contentsOfDirectory(atPath: imgCacheDir.path)) ?? []).contains { $0.hasPrefix("clip-\(remoteE04ID.uuidString)") }
+                }, timeout: 2.0)
+                try check(wroteRemote, "E04 remote setup: workQueue must write clip-*.tiff before clearHistory() race trigger")
+                engine.clearHistory()
+                try check(pumpMainRunLoop(until: { remoteE04Done.value }, timeout: 3.0), "E04 remote image MainActor commit barrier timed out")
+                try check(engine.history.isEmpty, "E04: In-flight remote image MUST NOT resurrect into history after clearHistory()")
+
+                // S2-4: MainActor `isPeerAuthorizedProvider` rejecting `.files` MUST delete unpacked `actualDestDir` immediately!
+                let s24Tmp = FileManager.default.temporaryDirectory.appendingPathComponent("mla-s24-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: s24Tmp) }
+                try FileManager.default.createDirectory(at: s24Tmp, withIntermediateDirectories: true)
+                let s24Src = s24Tmp.appendingPathComponent("deny.txt")
+                try Data("deny-me".utf8).write(to: s24Src)
+                let s24Arch = s24Tmp.appendingPathComponent("deny.mlar")
+                let s24Art = try DirectoryArchive.packToFile(urls: [s24Src], destinationArchiveURL: s24Arch)
+                let s24FilesDir = t22Cache.appendingPathComponent("ClipboardFiles", isDirectory: true)
+                try? FileManager.default.removeItem(at: s24FilesDir)
+                let s24Offer = ClipOfferPayload(
+                    transferID: UUID(),
+                    originPeerID: "mac-B",
+                    kind: .files,
+                    sha256: s24Art.sha256,
+                    totalBytes: s24Art.archiveByteCount,
+                    chunkCount: 1,
+                    isConcealed: false,
+                    mimeHint: "application/x-maclink-archive",
+                    summary: "s24-deny-files"
+                )
+                let authCalls = LockedBox(0)
+                engine.isPeerAuthorizedProvider = { _ in
+                    var n = 0
+                    authCalls.mutate { c in
+                        c += 1
+                        n = c
+                    }
+                    return n == 1 // Allow stage-0 entry, reject MainActor post-unpack commit!
+                }
+                let s24LeaseDone = LockedBox(false)
+                engine.applyRemoteTransfer(
+                    offer: s24Offer,
+                    hlc: HLCStamp(timestampMs: 99999999, counter: 2),
+                    payload: .file(url: s24Arch, byteCount: s24Art.archiveByteCount, cleanupAfterSend: false)
+                ) {
+                    s24LeaseDone.value = true
+                }
+                try check(pumpMainRunLoop(until: { s24LeaseDone.value }, timeout: 3.0), "S2-4 unpack lease timed out")
+                let s24Cleaned = pumpMainRunLoop(until: {
+                    let entries = (try? FileManager.default.contentsOfDirectory(atPath: s24FilesDir.path)) ?? []
+                    return authCalls.value >= 2 && entries.isEmpty
+                }, timeout: 2.0)
+                engine.isPeerAuthorizedProvider = nil
+                try check(s24Cleaned, "S2-4 rejected .files payload MUST delete actualDestDir immediately on MainActor auth denial (authCalls=\(authCalls.value))")
             }
 
             // Q04: Duplicate destination directory returns actual suffixed `publishedDirectory`!
