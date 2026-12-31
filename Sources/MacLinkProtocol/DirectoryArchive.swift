@@ -744,8 +744,11 @@ public enum DirectoryArchive {
                 }
                 let outFile = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                 var fSt = Darwin.stat()
-                guard Darwin.fstat(fd, &fSt) == 0 && (fSt.st_mode & S_IFMT) == S_IFREG else {
-                    throw MacLinkError.ioFailure("fstat failed or non-regular file created for \(safePath) (errno \(errno))")
+                guard Darwin.fstat(fd, &fSt) == 0 else {
+                    throw MacLinkError.ioFailure("fstat failed for file \(safePath) (errno \(errno))")
+                }
+                guard (fSt.st_mode & S_IFMT) == S_IFREG else {
+                    throw MacLinkError.unsafeArchivePath("Non-regular file created for \(safePath)")
                 }
                 fileIdentityByPathBytes[exactPathBytes] = DirIdentity(dev: fSt.st_dev, ino: fSt.st_ino)
                 var remaining = dataLen

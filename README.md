@@ -20,8 +20,8 @@
 
 ## Roadmap
 
-- **Phase 1 (v0.1 — Current)**: Pure native Swift Universal macOS menu bar app (`macOS 14+`, Apple Silicon + Intel) unifying smart-link networking, Universal Control BLE keepalive + decoupling, full-type clipboard, and menu bar drag-and-drop transfer.
-- **Phase 2 (v0.2 — Hardware Bridge)**: Native driverless USB Magic Trackpad 2 (`05AC:0265`) multi-touch gesture bridge over ESP32-S3 (`firmware/`), reusing the reserved `controlReserved` protocol channel.
+- **Phase 1 (v0.1)**: Pure native Swift Universal macOS menu bar app (`macOS 14+`, Apple Silicon + Intel) unifying smart-link networking, Universal Control BLE keepalive + decoupling, full-type clipboard, and menu bar drag-and-drop transfer.
+- **Phase 2 (v0.2 — Current)**: Independent dual-screen keyboard/mouse + native USB Magic Trackpad 2 (`05AC:0265`) multi-touch bridge over ESP32-S3 (`firmware/maclink_hid_bridge/` + `MacLinkBridge`) over the encrypted `0x80` (`controlReserved`) channel, with 500ms hardware dead-man watchdog and `⌃⌥⌘Esc` emergency release (no screen mirroring).
 
 ## Build & Run (No Full Xcode Required)
 
@@ -35,12 +35,15 @@ swift run MacLinkSelftest
 ./scripts/bundle.sh
 ./scripts/bundle.sh --universal-build
 
-# 3. Optional: create a local trusted code-signing certificate so macOS 27.2+ remembers
+# 3. Optional: build & buttonlessly flash ESP32-S3 HID Bridge firmware (macOS + ESP-IDF v6.1+)
+./scripts/flash_bridge.sh
+
+# 4. Optional: create a local trusted code-signing certificate so macOS 27.2+ remembers
 #    "Allow Paste from Other Apps: Always Allow" across rebuilds
 ./scripts/setup_local_codesign.sh
 CODESIGN_IDENTITY="MacLinkAll Local Dev" ./scripts/bundle.sh --universal-build
 
-# 4. Run full XCTest / Swift Testing suite (when Xcode is installed or in CI)
+# 5. Run full XCTest / Swift Testing suite (when Xcode is installed or in CI)
 swift test
 ```
 

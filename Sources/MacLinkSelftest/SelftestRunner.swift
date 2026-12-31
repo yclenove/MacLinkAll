@@ -8,6 +8,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import ImageIO
+import MacLinkBridge
 import MacLinkClipboard
 import MacLinkContinuity
 import MacLinkNetwork
@@ -64,12 +65,16 @@ private final class SyncCollector: LinkManagerDelegate, @unchecked Sendable {
     let ackSem = DispatchSemaphore(value: 0)
     let connectedSem = DispatchSemaphore(value: 0)
     let authFailSem = DispatchSemaphore(value: 0)
+    let bridgeSem = DispatchSemaphore(value: 0)
+    let peerStatusSem = DispatchSemaphore(value: 0)
 
     private let lock = NSLock()
     private var _clips: [(transfer: ReceivedClipboardTransfer, receivedAt: Date)] = []
     private var _drops: [(drop: ReceivedFileDrop, receivedAt: Date)] = []
     private var _acks: [FileDropAckPayload] = []
     private var _states: [ConnectionState] = []
+    private var _bridgePayloads: [(payload: Data, peerID: String)] = []
+    private var _peerStatuses: [(status: PeerStatusPayload, peerID: String)] = []
     private var _connected = false
     private var _lastConnectedPeerID = ""
     private var _lastRTT: Double?
@@ -86,6 +91,8 @@ private final class SyncCollector: LinkManagerDelegate, @unchecked Sendable {
     var drops: [(drop: ReceivedFileDrop, receivedAt: Date)] { lock.withLock { _drops } }
     var acks: [FileDropAckPayload] { lock.withLock { _acks } }
     var states: [ConnectionState] { lock.withLock { _states } }
+    var bridgePayloads: [(payload: Data, peerID: String)] { lock.withLock { _bridgePayloads } }
+    var peerStatuses: [(status: PeerStatusPayload, peerID: String)] { lock.withLock { _peerStatuses } }
     var isConnected: Bool { lock.withLock { _connected } }
     var lastConnectedPeerID: String { lock.withLock { _lastConnectedPeerID } }
     var lastRTT: Double? { lock.withLock { _lastRTT } }
@@ -167,7 +174,130 @@ private final class SyncCollector: LinkManagerDelegate, @unchecked Sendable {
         ackSem.signal()
     }
 
-    func linkManager(_ manager: LinkManager, didReceivePeerStatus status: PeerStatusPayload) {}
+    func linkManager(_ manager: LinkManager, didReceivePeerStatus status: PeerStatusPayload, fromPeerID peerID: String) {
+        lock.withLock { _peerStatuses.append((status, peerID)) }
+        peerStatusSem.signal()
+    }
+
+    func linkManager(_ manager: LinkManager, didReceiveControlBridgePayload payload: Data, fromPeerID peerID: String) {
+        lock.withLock { _bridgePayloads.append((payload, peerID)) }
+        bridgeSem.signal()
+    }
+}
+
+private final class MockControlBridgeDriver: ControlBridgeDriver, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isAccessibilityTrusted: Bool = true
+    private var _isMultitouchAvailable: Bool = true
+    private var _isCapsLockActive: Bool = false
+    private var _receiverHardwareStatus = BridgeHardwareStatus(
+        connected: true,
+        serial: "MACLINK_S3_V2",
+        mtDriverReady: true,
+        keyboardReady: true,
+        firmwareVersion: "v0.2"
+    )
+    private var _mockLocation = CGPoint(x: 500, y: 400)
+    private var _mockBounds = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+
+    var isAccessibilityTrusted: Bool {
+        get { lock.withLock { _isAccessibilityTrusted } }
+        set { lock.withLock { _isAccessibilityTrusted = newValue } }
+    }
+    var isMultitouchAvailable: Bool {
+        get { lock.withLock { _isMultitouchAvailable } }
+        set { lock.withLock { _isMultitouchAvailable = newValue } }
+    }
+    var isCapsLockActive: Bool {
+        get { lock.withLock { _isCapsLockActive } }
+        set { lock.withLock { _isCapsLockActive = newValue } }
+    }
+    var receiverHardwareStatus: BridgeHardwareStatus {
+        get { lock.withLock { _receiverHardwareStatus } }
+        set { lock.withLock { _receiverHardwareStatus = newValue } }
+    }
+    var mockLocation: CGPoint {
+        get { lock.withLock { _mockLocation } }
+        set { lock.withLock { _mockLocation = newValue } }
+    }
+    var mockBounds: CGRect {
+        get { lock.withLock { _mockBounds } }
+        set { lock.withLock { _mockBounds = newValue } }
+    }
+    var captureActive = false
+    var captureStartCount = 0
+    var restoreCursorCount = 0
+    var multitouchActive = false
+    var warpedPoints: [CGPoint] = []
+    var sentMouse: [(UInt8, Int16, Int16, Int8)] = []
+    var sentMultiTouch: [(UInt8, UInt8, [BridgeTouchPoint])] = []
+    var sentKeyboard: [(UInt8, [UInt8])] = []
+    var sentConsumer: [UInt16] = []
+    var keepaliveCount = 0
+    var releaseAllCount = 0
+    var edgeMonitorReturnEdge: ScreenEdge?
+    private var multitouchCallback: (@Sendable ([BridgeTouchPoint]) -> Void)?
+
+    func currentCursorLocation() -> CGPoint? { lock.withLock { _mockLocation } }
+    func displayBounds(containing point: CGPoint) -> CGRect { lock.withLock { _mockBounds } }
+    func warpCursor(to point: CGPoint) { lock.withLock { warpedPoints.append(point); _mockLocation = point } }
+
+    func startCapture(onEvent: @escaping @Sendable (CapturedBridgeInputEvent) -> Bool) -> Bool {
+        lock.withLock {
+            guard _isAccessibilityTrusted else { return false }
+            captureActive = true
+            captureStartCount += 1
+            return true
+        }
+    }
+
+    func stopCaptureAndRestoreCursor() {
+        lock.withLock {
+            captureActive = false
+            restoreCursorCount += 1
+        }
+    }
+
+    func startMultitouch(onFrame: @escaping @Sendable ([BridgeTouchPoint]) -> Void) -> Bool {
+        lock.withLock {
+            multitouchActive = true
+            multitouchCallback = onFrame
+            return true
+        }
+    }
+
+    func stopMultitouch() {
+        lock.withLock {
+            multitouchActive = false
+            multitouchCallback = nil
+        }
+    }
+
+    func injectMultitouch(_ fingers: [BridgeTouchPoint]) {
+        let cb = lock.withLock { multitouchCallback }
+        cb?(fingers)
+    }
+
+    func startHardware(onStatus: @escaping @Sendable (BridgeHardwareStatus) -> Void) {
+        onStatus(receiverHardwareStatus)
+    }
+
+    func stopHardware() {}
+    func refreshHardwareNow() {}
+    func sendHardwareMouse(buttons: UInt8, dx: Int16, dy: Int16, wheelV: Int8) { lock.withLock { sentMouse.append((buttons, dx, dy, wheelV)) } }
+    func sendHardwareMultiTouch(buttons: UInt8, flags: UInt8, fingers: [BridgeTouchPoint]) { lock.withLock { sentMultiTouch.append((buttons, flags, fingers)) } }
+    func sendHardwareKeyboard(modifiers: UInt8, keycodes: [UInt8]) { lock.withLock { sentKeyboard.append((modifiers, keycodes)) } }
+    func sendHardwareConsumerKey(usage: UInt16) { lock.withLock { sentConsumer.append(usage) } }
+    func sendHardwareKeepalive() { lock.withLock { keepaliveCount += 1 } }
+    func sendHardwareReleaseAll() { lock.withLock { releaseAllCount += 1 } }
+    func startReceiverEdgeMonitor(returnEdge: ScreenEdge, onReturn: @escaping @Sendable (ScreenEdge, UInt16) -> Void) { lock.withLock { edgeMonitorReturnEdge = returnEdge } }
+    func stopReceiverEdgeMonitor() { lock.withLock { edgeMonitorReturnEdge = nil } }
+
+    var snapshot: (captureActive: Bool, restoreCursorCount: Int, releaseAllCount: Int, multitouchActive: Bool, warped: [CGPoint], mouseCount: Int, touchCount: Int, keyCount: Int) {
+        lock.withLock {
+            (captureActive, restoreCursorCount, releaseAllCount, multitouchActive, warpedPoints, sentMouse.count, sentMultiTouch.count, sentKeyboard.count)
+        }
+    }
 }
 
 private func makeSyntheticTIFF(width: Int = 96, height: Int = 64, noisy: Bool = false) throws -> Data {
@@ -322,6 +452,9 @@ private final class RawV3TestPeerSession: @unchecked Sendable {
     private let sendPingInsteadOfUpgradeConfirm: Bool
     private let ignorePeerHalfClose: Bool
     private let lock = NSLock()
+    /// S2-2: Strictly serializes counter assignment, AES-GCM encryption, and `NWConnection.send` across caller threads
+    /// so concurrent `main` vs `q` sends can never invert frame counters (`replayDetected`).
+    private let sendLock = NSLock()
     private var heldUpgradeConfirm: HandshakeConfirmPayload?
     private var isClosed = false
 
@@ -370,9 +503,11 @@ private final class RawV3TestPeerSession: @unchecked Sendable {
             completion?(.posix(.ENOTCONN))
             return
         }
+        sendLock.lock()
         let frame = WireFrame(type: type, hlc: clock.tick(), payload: payload)
         guard let body = try? sess.encrypt(frame),
               let wire = try? FrameCodec.encodeWirePacket(body: body) else {
+            sendLock.unlock()
             print("[RawV3TestPeerSession] sendEncrypted skipped: encrypt failed")
             completion?(.posix(.EINVAL))
             return
@@ -381,10 +516,13 @@ private final class RawV3TestPeerSession: @unchecked Sendable {
             if let err { print("[RawV3TestPeerSession] sendEncrypted error: \(err)") }
             completion?(err)
         })
+        sendLock.unlock()
     }
 
     func sendHalfClose() {
+        sendLock.lock()
         conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
+        sendLock.unlock()
     }
 
     func sendUpgradeConfirm(upgradeID: UUID, isUpgradeProbe: Bool = true) {
@@ -2336,7 +2474,7 @@ struct MacLinkSelftestMain {
             let p6CancelIDs = LockedBox<[UUID]>([])
             let p6CancelSem = DispatchSemaphore(value: 0)
             listenerP6.newConnectionHandler = { conn in
-                let s = RawV3TestPeerSession(conn: conn, queue: q, serverIdentity: srvID, serverKey: srvKey, pairingCode: code, holdUpgradeConfirm: true) { sess, frame in
+                let s = RawV3TestPeerSession(conn: conn, queue: q, serverIdentity: srvID, serverKey: srvKey, pairingCode: code, holdUpgradeConfirm: true, ignorePeerHalfClose: true) { sess, frame in
                     if frame.type == .handshakeConfirm { gotP6Sem.signal() }
                     else if frame.type == .ping { sess.sendEncrypted(type: .pong, payload: frame.payload); p6PingSem.signal() }
                     else if frame.type == .transferCancel {
@@ -3028,6 +3166,470 @@ struct MacLinkSelftestMain {
             try check(parseClientBenchArgs(portStr: "43989", sizeStr: "0") == nil, "Zero sizeMB must fail (N10)")
             try check(parseClientBenchArgs(portStr: "43989", sizeStr: "4096") == nil, "sizeMB > 2048 default archive cap must fail (H04)")
             try check(parseClientBenchArgs(portStr: "43989", sizeStr: "16") != nil, "Valid bench args must pass")
+        }
+
+        // 24. Phase 2 ControlBridgeCodec & USBKeycodeMapper strict bounds & roundtrip
+        run("24. Phase 2 ControlBridgeCodec binary roundtrip, clamping, reject malformed & USBKeycodeMapper") {
+            let messages: [ControlBridgeMessage] = [
+                .keepalive,
+                .sessionEnter(edge: .right, normalizedPos: 6500),
+                .sessionExit,
+                .emergencyReleaseAll,
+                .mouse(buttons: 0x03, dx: -150, dy: 280, wheelV: 2),
+                .multiTouch(
+                    buttons: 0x01,
+                    flags: 0x00,
+                    fingers: [
+                        BridgeTouchPoint(id: 0, state: 3, fingerType: 2, x: -2000, y: 1200),
+                        BridgeTouchPoint(id: 1, state: 4, fingerType: 3, x: 1800, y: -900),
+                    ]
+                ),
+                .keyboard(modifiers: 0x0A, keycodes: [0x04, 0x16, 0x28]),
+                .consumerKey(usage: 0x00E9),
+                .edgeReturn(edge: .left, normalizedPos: 5000),
+            ]
+            for msg in messages {
+                let wire = ControlBridgeCodec.encode(msg)
+                try check(wire.count <= MacLinkConstants.maxControlBridgePayloadBytes, "Encoded bridge frame exceeds 256B")
+                let decoded = try ControlBridgeCodec.decode(wire)
+                try check(decoded == msg, "ControlBridgeCodec roundtrip mismatch for \(msg)")
+            }
+
+            // Coordinate, dedup & array clamping + isDroppable lift protection (B S1-2 + A S2-6)
+            let clampedTouch = BridgeTouchPoint(id: 99, state: 4, fingerType: 2, x: -9999, y: 9999)
+            try check(clampedTouch.x == BridgeTouchPoint.minX && clampedTouch.y == BridgeTouchPoint.maxY && clampedTouch.id == (99 & 0x0F), "BridgeTouchPoint clamping failed")
+            let distinctEight = (0..<8).map { BridgeTouchPoint(id: UInt8($0), state: 4, fingerType: 2, x: Int16($0 * 100), y: 0) }
+            let decodedOverTouch = try ControlBridgeCodec.decode(ControlBridgeCodec.encode(.multiTouch(buttons: 0, flags: 0, fingers: distinctEight)))
+            if case .multiTouch(_, _, let decodedFingers) = decodedOverTouch {
+                try check(decodedFingers.count == 5, "Finger array must clamp strictly to 5")
+            } else {
+                throw TestFailure(message: "Expected .multiTouch")
+            }
+            try check(ControlBridgeMessage.multiTouch(buttons: 0, flags: 0x00, fingers: [clampedTouch]).isDroppable, "Active multiTouch must remain droppable")
+            try check(!ControlBridgeMessage.multiTouch(buttons: 0, flags: 0x01, fingers: []).isDroppable, "multiTouch lift (flags=0x01) MUST NOT be droppable (B S1-2)")
+            try check(!ControlBridgeMessage.multiTouch(buttons: 0, flags: 0x00, fingers: []).isDroppable, "Empty multiTouch lift MUST NOT be droppable")
+            try check(!ControlBridgeMessage.multiTouch(buttons: 0, flags: 0x00, fingers: [BridgeTouchPoint(id: 0, state: 7, x: 0, y: 0)]).isDroppable, "multiTouch contact with state=7 MUST NOT be droppable (A S2-7)")
+
+            // Reject invalid payloads (A S2-6 + A S2-7)
+            let badSamples: [Data] = [
+                Data(),
+                Data([0x02, 0x00]),
+                Data([0x01, 0xFE]),
+                Data([0x01, 0x00, 0xAA]),
+                Data([0x01, 0x01, 0x09, 0x00, 0x00]), // bad edge
+                Data([0x01, 0x10, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00]), // reserved mouse button bits
+                Data([0x01, 0x11, 0x80, 0x00, 0x00]), // reserved multiTouch button bits
+                Data([0x01, 0x11, 0x00, 0x00, 0x06]), // > 5 fingers
+                Data([0x01, 0x11, 0x00, 0x02, 0x00]), // unsupported multiTouch flag bit
+                Data([0x01, 0x11, 0x00, 0x00, 0x01, 0x70, 0x17, 0x00, 0x00, 0x00, 0x04, 0x02, 0x20, 0x20, 0x20]), // out-of-range x (+6000)
+                Data([0x01, 0x11, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x02, 0x20, 0x20, 0x20]), // invalid MT state 5
+                Data([0x01, 0x11, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x02, 0x20, 0x20, 0x20,
+                                                    0x00, 0x00, 0x00, 0x00, 0x01, 0x04, 0x02, 0x20, 0x20, 0x20]), // duplicate finger ID
+                Data([0x01, 0x12, 0x00, 0x07]),       // > 6 keycodes
+                Data([0x01, 0x12, 0x00, 0x01, 0x01]), // invalid HID error keycode 0x01
+                Data([0x01, 0x12, 0x00, 0x01, 0xF0]), // out-of-range HID keycode
+                Data([0x01, 0x12, 0x00, 0x02, 0x04, 0x04]), // duplicate keycode
+                Data([0x01, 0x13, 0x30, 0x00]),       // disallowed consumer usage 0x0030 (Power)
+                Data(repeating: 0x01, count: MacLinkConstants.maxControlBridgePayloadBytes + 1),
+            ]
+            for bad in badSamples {
+                var threw = false
+                do { _ = try ControlBridgeCodec.decode(bad) } catch { threw = true }
+                try check(threw, "ControlBridgeCodec must reject invalid payload len=\(bad.count)")
+            }
+
+            // USBKeycodeMapper checks
+            try check(USBKeycodeMapper.usbKeycode(for: 0x00) == 0x04, "Carbon 'A' must map to HID 0x04")
+            try check(USBKeycodeMapper.usbKeycode(for: 0x24) == 0x28, "Carbon Return must map to HID 0x28")
+            try check(USBKeycodeMapper.usbKeycode(for: 0x35) == 0x29, "Carbon Esc must map to HID 0x29")
+            try check(USBKeycodeMapper.usbKeycode(for: 0x7B) == 0x50, "Carbon LeftArrow must map to HID 0x50")
+            try check(USBKeycodeMapper.consumerUsage(forSystemMediaKeyType: 0) == 0x00E9, "SoundUp usage mismatch")
+            try check(USBKeycodeMapper.consumerUsage(forSystemMediaKeyType: 16) == 0x00CD, "Play/Pause usage mismatch")
+            try check(USBKeycodeMapper.usbModifierBits(from: CGEventFlags(rawValue: CGEventFlags.maskControl.rawValue | 0x0000_0001)) == 0x01, "Left Control bitmask mismatch")
+            try check(USBKeycodeMapper.usbModifierBits(from: CGEventFlags(rawValue: CGEventFlags.maskControl.rawValue | 0x0000_2000)) == 0x10, "Right Control bitmask mismatch")
+            try check(USBKeycodeMapper.usbModifierBits(from: CGEventFlags(rawValue: CGEventFlags.maskShift.rawValue | 0x0000_0002)) == 0x02, "Left Shift bitmask mismatch")
+            try check(USBKeycodeMapper.usbModifierBits(from: CGEventFlags(rawValue: CGEventFlags.maskShift.rawValue | 0x0000_0004)) == 0x20, "Right Shift bitmask mismatch")
+            try check(USBKeycodeMapper.usbModifierBits(from: CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | 0x0000_0020)) == 0x04, "Left Alt bitmask mismatch")
+            try check(USBKeycodeMapper.usbModifierBits(from: CGEventFlags(rawValue: CGEventFlags.maskAlternate.rawValue | 0x0000_0040)) == 0x40, "Right Alt bitmask mismatch")
+            try check(USBKeycodeMapper.usbModifierBits(from: CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x0000_0008)) == 0x08, "Left Cmd bitmask mismatch")
+            try check(USBKeycodeMapper.usbModifierBits(from: CGEventFlags(rawValue: CGEventFlags.maskCommand.rawValue | 0x0000_0010)) == 0x80, "Right Cmd bitmask mismatch")
+        }
+
+        // 25. Phase 2 LinkManager 0x80 E2E delivery, burst cap (32) + non-starvation, revocation block & legacy PeerStatus compat
+        run("25. Phase 2 LinkManager 0x80 encrypted E2E, burst cap (32), revocation block & PeerStatus compat") {
+            let legacyJSON = Data("{\"interfaceName\":\"bridge0\",\"linkTier\":0,\"bleKeepaliveActive\":true,\"universalClipboardDecoupled\":false}".utf8)
+            let legacyDecoded = try JSONDecoder().decode(PeerStatusPayload.self, from: legacyJSON)
+            try check(legacyDecoded.bridgeCapability == nil, "v0.1.12 PeerStatus JSON without bridgeCapability must decode cleanly")
+
+            let port: UInt16 = 44020
+            let code = "BRIDGE-25"
+            let (srvID, srvKey) = makeCryptoIdentity(name: "BrSrv")
+            let (cliID, cliKey) = makeCryptoIdentity(name: "BrCli")
+            let srv = LinkManager(localIdentity: srvID, config: LinkConfig(listenPort: port, pairingCode: code), deviceSigningKey: srvKey, enableBonjour: false)
+            let cli = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: port + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: port), deviceSigningKey: cliKey, enableBonjour: false)
+            let sCol = SyncCollector(); let cCol = SyncCollector()
+            srv.delegate = sCol; cli.delegate = cCol
+            srv.start(); Thread.sleep(forTimeInterval: 0.15); cli.start()
+            defer { cli.stop(); srv.stop() }
+            try check(sCol.connectedSem.wait(timeout: .now() + 5.0) == .success && cCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "25 connect failed")
+
+            // Burst 500 droppable mouse packets + critical multiTouch lift + 100 keyboard frames + post-burst lift eviction test + critical emergency + fileDropAck
+            for i in 1...500 {
+                let msg = ControlBridgeMessage.mouse(buttons: 0, dx: Int16(i % 20), dy: 1, wheelV: 0)
+                cli.sendControlBridgePayload(ControlBridgeCodec.encode(msg), droppable: msg.isDroppable, expectedPeerID: srvID.peerID)
+            }
+            let liftFrameBefore = ControlBridgeCodec.encode(.multiTouch(buttons: 0, flags: 0x01, fingers: []))
+            cli.sendControlBridgePayload(liftFrameBefore, droppable: false, expectedPeerID: srvID.peerID)
+            let partialLiftFrame = ControlBridgeCodec.encode(.multiTouch(buttons: 0, flags: 0x00, fingers: [
+                BridgeTouchPoint(id: 0, state: 4, x: -200, y: 0),
+                BridgeTouchPoint(id: 1, state: 4, x: 0, y: 0),
+                BridgeTouchPoint(id: 2, state: 7, x: 200, y: 0),
+            ]))
+            cli.sendControlBridgePayload(partialLiftFrame, droppable: false, expectedPeerID: srvID.peerID)
+            for k in 0..<100 {
+                let kbMsg = ControlBridgeMessage.keyboard(modifiers: 0, keycodes: [UInt8(0x04 + (k % 20))])
+                cli.sendControlBridgePayload(ControlBridgeCodec.encode(kbMsg), droppable: kbMsg.isDroppable, expectedPeerID: srvID.peerID)
+            }
+            let liftFrameAfter = ControlBridgeCodec.encode(.multiTouch(buttons: 1, flags: 0x01, fingers: []))
+            cli.sendControlBridgePayload(liftFrameAfter, droppable: false, expectedPeerID: srvID.peerID)
+            let criticalExit = ControlBridgeCodec.encode(.emergencyReleaseAll)
+            cli.sendControlBridgePayload(criticalExit, droppable: false, expectedPeerID: srvID.peerID)
+            let criticalAck = FileDropAckPayload(transferID: UUID(), succeeded: true, savedPath: "/tmp/priority-ack")
+            cli.sendFileDropAck(criticalAck, targetPeerID: srvID.peerID)
+
+            try check(cli.droppableBridgeQueueCountForTesting <= MacLinkConstants.maxQueuedDroppableBridgeFrames, "Queued droppable 0x80 frames exceeded cap 32")
+            try check(cli.reliableBridgeQueueCountForTesting <= MacLinkConstants.maxQueuedReliableBridgeFrames + 1, "Queued non-droppable 0x80 frames exceeded cap 64")
+            try check(sCol.ackSem.wait(timeout: .now() + 4.0) == .success, "Critical fileDropAck starved behind 0x80 burst")
+            let bridgeDeadline = Date().addingTimeInterval(4.0)
+            while Date() < bridgeDeadline {
+                let gotExit = sCol.bridgePayloads.contains { $0.payload == criticalExit && $0.peerID == cliID.peerID }
+                let gotLift1 = sCol.bridgePayloads.contains { $0.payload == liftFrameBefore && $0.peerID == cliID.peerID }
+                let gotPartialLift = sCol.bridgePayloads.contains { $0.payload == partialLiftFrame && $0.peerID == cliID.peerID }
+                let gotLift2 = sCol.bridgePayloads.contains { $0.payload == liftFrameAfter && $0.peerID == cliID.peerID }
+                if gotExit && gotLift1 && gotPartialLift && gotLift2 { break }
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            try check(sCol.bridgePayloads.contains { $0.payload == criticalExit && $0.peerID == cliID.peerID }, "Critical non-droppable 0x80 emergencyReleaseAll did not arrive")
+            try check(sCol.bridgePayloads.contains { $0.payload == liftFrameBefore && $0.peerID == cliID.peerID }, "Critical pre-burst multiTouch lift frame starved (B S1-2)")
+            try check(sCol.bridgePayloads.contains { $0.payload == partialLiftFrame && $0.peerID == cliID.peerID }, "Critical pre-burst partial-lift (state=7) multiTouch frame evicted by keyboard burst")
+            try check(sCol.bridgePayloads.contains { $0.payload == liftFrameAfter && $0.peerID == cliID.peerID }, "Critical post-burst multiTouch lift frame failed to evict/deliver (B S2-5)")
+
+            // Oversized PeerStatus (>4 KiB) dropped deterministically BEFORE subsequent valid status arrives (A S2-2 + B S2-5)
+            let prevStatusCount = sCol.peerStatuses.count
+            let hugeStatus = PeerStatusPayload(
+                interfaceName: String(repeating: "x", count: 5000),
+                linkTier: .wifi,
+                bleKeepaliveActive: true,
+                universalClipboardDecoupled: false
+            )
+            cli.sendPeerStatus(hugeStatus)
+            let sentStatus = PeerStatusPayload(
+                interfaceName: "bridge0",
+                linkTier: .thunderbolt,
+                bleKeepaliveActive: true,
+                universalClipboardDecoupled: true,
+                bridgeCapability: ControlBridgeCapability(supported: true, hardwareBridgeReady: true, multitouchReady: true, keyboardReady: true, firmwareVersion: "v0.2")
+            )
+            cli.sendPeerStatus(sentStatus)
+            try check(sCol.peerStatusSem.wait(timeout: .now() + 3.0) == .success, "Server did not receive PeerStatus")
+            try check(sCol.peerStatuses.count == prevStatusCount + 1 && sCol.peerStatuses.last?.peerID == cliID.peerID && sCol.peerStatuses.last?.status.interfaceName == "bridge0" && sCol.peerStatuses.last?.status.bridgeCapability?.hardwareBridgeReady == true, "Oversized PeerStatus must be dropped while valid PeerStatus arrives with authenticated fromPeerID")
+
+            // Revoked peer must NEVER send or receive 0x80 payloads (wait deterministically for disconnect)
+            let beforeRevokeCount = sCol.bridgePayloads.count
+            srv.updateConfig(LinkConfig(listenPort: port, pairingCode: code, revokedPeerIDs: [cliID.peerID]))
+            let revokeDeadline = Date().addingTimeInterval(2.0)
+            while Date() < revokeDeadline && cli.activeConnectionSummary != nil {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            cli.sendControlBridgePayload(ControlBridgeCodec.encode(.sessionEnter(edge: .right, normalizedPos: 5000)), droppable: false, expectedPeerID: srvID.peerID)
+            Thread.sleep(forTimeInterval: 0.05)
+            try check(sCol.bridgePayloads.count == beforeRevokeCount, "Revoked peer 0x80 payload must be rejected")
+        }
+
+        // 26. Phase 2 ControlBridgeCoordinator state machine, cursor restore & receiver dead-man release
+        run("26. Phase 2 ControlBridgeCoordinator edge switch, Ctrl+Opt+Cmd+Esc release, sleep/disconnect cursor restore") {
+            let drv = MockControlBridgeDriver()
+            let coord = ControlBridgeCoordinator(driver: drv)
+            let sent = LockedBox<[(ControlBridgeMessage, String)]>([])
+            coord.onSendBridgeMessage = { msg, peer in
+                sent.mutate { $0.append((msg, peer)) }
+            }
+            coord.start()
+            defer { coord.stop() }
+            // S1-3 + B S1-1 check: updateConfig(enabled:false) must flip hardwareBridgeReady=false SYNCHRONOUSLY before queue flush!
+            coord.updatePeerConnection(activePeerID: "pk-remote01", capability: ControlBridgeCapability(supported: true, hardwareBridgeReady: true, multitouchReady: true, keyboardReady: true, firmwareVersion: "v0.2"))
+            coord.updateConfig(ControlBridgeConfig(enabled: false, remoteScreenEdge: .right, edgeResistancePx: 12, enableMultitouchPassThrough: true, mouseSensitivity: 1.0))
+            try check(!coord.localCapability.hardwareBridgeReady, "hardwareBridgeReady MUST be false immediately after updateConfig(enabled: false) (B S1-1)")
+            coord.updateConfig(ControlBridgeConfig(enabled: true, remoteScreenEdge: .right, edgeResistancePx: 12, enableMultitouchPassThrough: true, mouseSensitivity: 1.0))
+            let remoteCap = ControlBridgeCapability(supported: true, hardwareBridgeReady: true, multitouchReady: true, keyboardReady: true, firmwareVersion: "v0.2")
+            coord.updatePeerConnection(activePeerID: "pk-remote01", capability: remoteCap)
+            coord.syncForTesting()
+            try check(coord.localCapability.hardwareBridgeReady, "hardwareBridgeReady must flip true once bridge.enabled=true and hardware ready (S1-3)")
+
+            // Real MultitouchCaptureBridge staggered & simultaneous lift snapshot tests (S1-2 / B S1-1)
+            var mtTracking = false
+            let f1Active = BridgeTouchPoint(id: 0, state: 4, x: -100, y: 100)
+            let f2Active = BridgeTouchPoint(id: 1, state: 4, x: 100, y: 100)
+            let f1Stop = BridgeTouchPoint(id: 0, state: 7, x: -100, y: 100)
+            let f2Stop = BridgeTouchPoint(id: 1, state: 7, x: 100, y: 100)
+            try check(MultitouchCaptureBridge.processTouchContactSnapshot([f1Active], isTracking: &mtTracking) == nil && !mtTracking, "Single finger must not trigger multiTouch")
+            try check(MultitouchCaptureBridge.processTouchContactSnapshot([f1Active, f2Active], isTracking: &mtTracking)?.count == 2 && mtTracking, "Two active fingers must enter tracking")
+            let staggeredOut = MultitouchCaptureBridge.processTouchContactSnapshot([f1Active, f2Stop], isTracking: &mtTracking)
+            try check(staggeredOut == [] && !mtTracking, "Staggered lift [active, stop] MUST emit [] and exit tracking immediately")
+            try check(MultitouchCaptureBridge.processTouchContactSnapshot([f1Active], isTracking: &mtTracking) == nil, "Remaining single finger after staggered lift must stay ignored")
+            try check(MultitouchCaptureBridge.processTouchContactSnapshot([f1Active, f2Active], isTracking: &mtTracking)?.count == 2 && mtTracking, "Re-engaging 2 fingers failed")
+            let simLiftOut = MultitouchCaptureBridge.processTouchContactSnapshot([f1Stop, f2Stop], isTracking: &mtTracking)
+            try check(simLiftOut == [] && !mtTracking, "Simultaneous lift [stop, stop] MUST emit [] and exit tracking immediately")
+
+            // Toggle enter remote control
+            try check(coord.toggleRemoteControlNow(), "toggleRemoteControlNow must enter remote control")
+            try check(coord.currentRole == .controllingRemote(peerID: "pk-remote01"), "Coordinator must enter .controllingRemote")
+            try check(drv.snapshot.captureActive && drv.snapshot.multitouchActive, "Capture and multitouch must be active")
+
+            // Double-scroll prevention + staggered lift defense in coordinator
+            let sentCountBeforeScroll = sent.value.count
+            drv.injectMultitouch([f1Active, f2Active])
+            _ = coord.handleCapturedInputEvent(.mouse(buttons: 0, dx: 0, dy: 0, wheelV: 3))
+            try check(sent.value.dropFirst(sentCountBeforeScroll).allSatisfy {
+                if case .mouse(_, _, _, let w) = $0.0 { return w == 0 }
+                return true
+            }, "wheelV must be suppressed while >=2-finger multitouch is active")
+            let countBeforeStagger = sent.value.count
+            drv.injectMultitouch([f1Active, f2Stop])
+            try check(sent.value.dropFirst(countBeforeStagger).contains {
+                if case .multiTouch(_, let fl, let pts) = $0.0 { return (fl & 0x01) != 0 && pts.isEmpty }
+                return false
+            }, "Staggered [active, stop] injected into coordinator MUST send lift flags=0x01, fingers=[]")
+            let sentCountBeforeWheelRestore = sent.value.count
+            _ = coord.handleCapturedInputEvent(.mouse(buttons: 0, dx: 0, dy: 0, wheelV: 3))
+            try check(sent.value.dropFirst(sentCountBeforeWheelRestore).contains {
+                if case .mouse(_, _, _, let w) = $0.0 { return w == 3 }
+                return false
+            }, "wheelV must resume normally immediately after staggered lift")
+
+            // Same-peer remote hardware hot-unplug must exit .controllingRemote & restore cursor (A S2-2)
+            let prevRestore = drv.snapshot.restoreCursorCount
+            coord.updatePeerConnection(
+                activePeerID: "pk-remote01",
+                capability: ControlBridgeCapability(supported: true, hardwareBridgeReady: false, multitouchReady: true, keyboardReady: false, firmwareVersion: "v0.2")
+            )
+            let unplugDeadline = Date().addingTimeInterval(2.0)
+            while Date() < unplugDeadline && coord.currentRole != .idle {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            try check(coord.currentRole == .idle && drv.snapshot.restoreCursorCount > prevRestore, "Peer hardware unplug must exit .controllingRemote and restore cursor (A S2-2)")
+            coord.updatePeerConnection(activePeerID: "pk-remote01", capability: remoteCap)
+            Thread.sleep(forTimeInterval: 0.5)
+            try check(coord.toggleRemoteControlNow(), "Re-enter after hot-unplug recovery failed")
+
+            // B S1-1 + A S2-5: Non-finite mouse delta must not trap; stale multitouch callback after exit must emit ZERO messages
+            try check(coord.handleCapturedInputEvent(.mouse(buttons: 0, dx: .nan, dy: .infinity, wheelV: 0)), "Non-finite mouse delta must be ignored safely without trapping")
+            let preExitRestore = drv.snapshot.restoreCursorCount
+            coord.handleIncomingMessage(.sessionEnter(edge: .left, normalizedPos: 5000), fromPeerID: "pk-remote01")
+            coord.syncForTesting()
+            try check(coord.currentRole == .receivingRemote(peerID: "pk-remote01"), "Incoming .sessionEnter during .controllingRemote must switch cleanly to .receivingRemote (A S0-2)")
+            try check(!drv.snapshot.captureActive && drv.snapshot.restoreCursorCount > preExitRestore, "Switching .controllingRemote -> .receivingRemote MUST restore cursor & stop capture (A S0-2)")
+            let sentCountAfterSwitch = sent.value.count
+            drv.injectMultitouch([f1Active, f2Active])
+            try check(sent.value.count == sentCountAfterSwitch, "Stale multitouch callback after leaving .controllingRemote must emit ZERO messages (B S1-1)")
+
+            // Receiver disconnect ("断开远程接收") via toggleRemoteControlNow must notify peer & block sessionless resurrection (A S1-3 / B S1-3)
+            let sentBeforeRxStop = sent.value.count
+            try check(coord.toggleRemoteControlNow() && coord.currentRole == .idle, "toggleRemoteControlNow in .receivingRemote must return to .idle")
+            try check(sent.value.dropFirst(sentBeforeRxStop).contains { if case .sessionExit = $0.0 { return true }; return false }, "Receiver disconnect must notify controller with .sessionExit")
+            let mouseCountAfterRxStop = drv.snapshot.mouseCount
+            coord.handleIncomingMessage(.mouse(buttons: 0, dx: 5, dy: 5, wheelV: 0), fromPeerID: "pk-remote01")
+            coord.syncForTesting()
+            try check(coord.currentRole == .idle && drv.snapshot.mouseCount == mouseCountAfterRxStop, "Sessionless .mouse without .sessionEnter must NEVER resurrect .receivingRemote")
+
+            // Initial Caps Lock state alignment (B S2-2): no spurious toggle on first Shift flagsChanged
+            Thread.sleep(forTimeInterval: 0.46)
+            drv.isCapsLockActive = true
+            try check(coord.toggleRemoteControlNow(), "Re-enter with Caps Lock active failed")
+            let sentBeforeShift = sent.value.count
+            _ = coord.handleCapturedInputEvent(.flagsChanged(flags: [.maskAlphaShift, .maskShift]))
+            let capsFrames = sent.value.dropFirst(sentBeforeShift).filter {
+                if case .keyboard(_, let kcs) = $0.0 { return kcs.contains(0x39) }
+                return false
+            }
+            try check(capsFrames.isEmpty, "Initial active Caps Lock must NOT synthesize spurious 0x39 toggle on Shift press (B S2-2)")
+
+            // Key press + Esc emergency exit -> MUST restore cursor & emit emergencyReleaseAll + sessionExit!
+            _ = coord.handleCapturedInputEvent(.keyDown(cgKeyCode: 0x00, flags: .maskCommand))
+            let consumedEsc = coord.handleCapturedInputEvent(.keyDown(cgKeyCode: 0x35, flags: [.maskControl, .maskAlternate, .maskCommand]))
+            try check(consumedEsc, "Ctrl+Opt+Cmd+Esc emergency shortcut must be consumed")
+            coord.syncForTesting()
+            try check(coord.currentRole == .idle && !drv.snapshot.captureActive && drv.snapshot.restoreCursorCount >= 1, "Emergency exit must restore local cursor & stop capture")
+            try check(sent.value.contains { if case .emergencyReleaseAll = $0.0 { return true }; return false }, "Emergency exit must transmit .emergencyReleaseAll")
+
+            // Incoming .sessionExit while .controllingRemote must restore cursor cleanly (A S1-3)
+            Thread.sleep(forTimeInterval: 0.46)
+            try check(coord.toggleRemoteControlNow(), "Re-enter for peer sessionExit test failed")
+            coord.handleIncomingMessage(.sessionExit, fromPeerID: "pk-remote01")
+            coord.syncForTesting()
+            try check(coord.currentRole == .idle && !drv.snapshot.captureActive, "Incoming .sessionExit while .controllingRemote must exit & restore cursor")
+
+            // Re-enter and simulate peer edgeReturn -> exits & warps cursor inward from opposite edge
+            Thread.sleep(forTimeInterval: 0.46)
+            try check(coord.toggleRemoteControlNow(), "Re-enter remote control failed")
+            coord.handleIncomingMessage(.edgeReturn(edge: .left, normalizedPos: 5000), fromPeerID: "pk-remote01")
+            coord.syncForTesting()
+            try check(coord.currentRole == .idle && !drv.snapshot.warped.isEmpty, "edgeReturn must exit remote control and warp cursor back")
+
+            // Receiver mode: sessionEnter -> mouse/multiTouch/keyboard -> peer disconnect auto-releases all hardware inputs!
+            coord.handleIncomingMessage(.sessionEnter(edge: .right, normalizedPos: 4000), fromPeerID: "pk-remote01")
+            coord.handleIncomingMessage(.mouse(buttons: 1, dx: 12, dy: -6, wheelV: 0), fromPeerID: "pk-remote01")
+            coord.handleIncomingMessage(.multiTouch(buttons: 0, flags: 0, fingers: [BridgeTouchPoint(id: 1, state: 3, x: 100, y: 200)]), fromPeerID: "pk-remote01")
+            coord.handleIncomingMessage(.keyboard(modifiers: 0x08, keycodes: [0x04]), fromPeerID: "pk-remote01")
+            coord.syncForTesting()
+            try check(drv.snapshot.mouseCount >= 1 && drv.snapshot.touchCount >= 1 && drv.snapshot.keyCount >= 1, "Receiver must dispatch mouse/multiTouch/keyboard to hardware driver")
+            coord.updatePeerConnection(activePeerID: nil, capability: nil)
+            coord.syncForTesting()
+            try check(coord.currentRole == .idle && drv.snapshot.releaseAllCount >= 2, "Peer disconnect must auto-release all hardware inputs")
+
+            // Receiver silence guard: restore peer link, trigger single-shot release at 2.5s (NO 16ms spam), then return to .idle at 5s
+            coord.updatePeerConnection(activePeerID: "pk-remote01", capability: remoteCap)
+            coord.handleIncomingMessage(.sessionEnter(edge: .right, normalizedPos: 5000), fromPeerID: "pk-remote01")
+            coord.syncForTesting()
+            try check(coord.currentRole == .receivingRemote(peerID: "pk-remote01"), "Receiver must enter .receivingRemote")
+            let relBeforeSilence = drv.snapshot.releaseAllCount
+            coord.runTickForTesting(simulatedSilenceSeconds: 2.6)
+            try check(drv.snapshot.releaseAllCount == relBeforeSilence + 1, "2.6s silence must trigger single-shot releaseAll")
+            coord.runTickForTesting(simulatedSilenceSeconds: 3.1)
+            try check(drv.snapshot.releaseAllCount == relBeforeSilence + 1, "Subsequent ticks before 5s must NOT spam releaseAll")
+            coord.runTickForTesting(simulatedSilenceSeconds: 5.1)
+            try check(coord.currentRole == .idle, "5s+ receiver silence must exit back to .idle")
+
+            // Edge-dwell Accessibility notice throttle (B S1-7 + B S2-3)
+            Thread.sleep(forTimeInterval: 0.50)
+            let noticeCount = LockedBox(0)
+            coord.onNotice = { _ in noticeCount.mutate { $0 += 1 } }
+            drv.isAccessibilityTrusted = false
+            drv.mockLocation = CGPoint(x: drv.mockBounds.maxX - 1.0, y: 400)
+            for _ in 0..<20 {
+                coord.runTickForTesting()
+            }
+            try check(noticeCount.value == 1, "Edge-dwell without Accessibility permission must emit exactly 1 throttled toast, got \(noticeCount.value)")
+
+            // Post-stop resurrection prevention (B S1-5 + B S1-7)
+            coord.stop()
+            coord.updatePeerConnection(activePeerID: "pk-remote01", capability: remoteCap)
+            coord.syncForTesting()
+            try check(!coord.toggleRemoteControlNow(), "toggleRemoteControlNow after stop() MUST return false (B S1-5)")
+            coord.handleIncomingMessage(.sessionEnter(edge: .right, normalizedPos: 5000), fromPeerID: "pk-remote01")
+            coord.syncForTesting()
+            try check(coord.currentRole == .idle, "Operations after stop() MUST NOT resurrect .controllingRemote or .receivingRemote")
+
+            // Round 16 S1-1 / S1-2: PeerSessionCallbackTracker RTT stability & fast same-peer disconnect/reconnect isolation
+            let tracker = PeerSessionCallbackTracker()
+            let tConn = tracker.recordConnectedAuthorized(peerID: "pk-p1")
+            try check(tConn.sessionChanged, "Initial connected transition must change session epoch")
+            let sNew = PeerStatusPayload(
+                interfaceName: "bridge0",
+                linkTier: .thunderbolt,
+                bleKeepaliveActive: true,
+                universalClipboardDecoupled: true,
+                bridgeCapability: remoteCap
+            )
+            let tok = tracker.recordPeerStatus(peerID: "pk-p1", status: sNew)
+            let tRtt = tracker.recordConnectedAuthorized(peerID: "pk-p1")
+            try check(!tRtt.sessionChanged && tRtt.sessionEpoch == tConn.sessionEpoch, "Same-peer RTT refresh must preserve sessionEpoch and sessionChanged=false")
+            try check(tracker.isLatestStatus(seq: tok.statusSeq, sessionEpoch: tok.sessionEpoch), "Same-peer RTT refresh must NOT invalidate pending peerStatus token")
+            try check(tracker.authoritativePeerStatus(forSessionEpoch: tRtt.sessionEpoch, peerID: "pk-p1")?.bridgeCapability == remoteCap, "Same-peer RTT refresh must retain latest authoritative bridgeCapability")
+
+            let tDisc = tracker.recordDisconnectedOrUnauthorized()
+            let tReconn = tracker.recordConnectedAuthorized(peerID: "pk-p1")
+            try check(tDisc.sessionChanged && tReconn.sessionChanged && tReconn.sessionEpoch != tConn.sessionEpoch, "Disconnect -> fast same-peer reconnect must bump sessionEpoch")
+            try check(!tracker.isLatestStatus(seq: tok.statusSeq, sessionEpoch: tok.sessionEpoch), "Pre-disconnect status token must be invalidated after disconnect/reconnect")
+            try check(tracker.authoritativePeerStatus(forSessionEpoch: tReconn.sessionEpoch, peerID: "pk-p1") == nil, "Fast same-peer reconnect must NEVER resurrect pre-disconnect PeerStatusPayload")
+            try check(tracker.invalidateSessionIfMatching(epoch: tReconn.sessionEpoch) != nil && tracker.invalidateSessionIfMatching(epoch: tReconn.sessionEpoch) == nil, "invalidateSessionIfMatching must only fire once per matching epoch")
+            let tP2 = tracker.recordConnectedAuthorized(peerID: "pk-p2")
+            try check(tracker.invalidateSessionIfPeerMatchesOrDisconnected(peerID: "pk-p1") == nil, "invalidateSessionIfPeerMatchesOrDisconnected must ignore superseded peer")
+            try check(tracker.invalidateSessionIfPeerMatchesOrDisconnected(peerID: "pk-p2") != nil, "invalidateSessionIfPeerMatchesOrDisconnected must invalidate matching peer")
+            let resetEpoch = tracker.resetSession()
+            try check(resetEpoch > tP2.sessionEpoch && !tracker.isLatestStateSeq(tReconn.stateSeq), "resetSession must advance epoch and invalidate prior stateSeq")
+
+            // Round 17 B S1-1: ControlBridgeCoordinator monotonic epoch rejection prevents delayed @MainActor clear from clobbering newer peer
+            let epochDrv = MockControlBridgeDriver()
+            let epochCoord = ControlBridgeCoordinator(driver: epochDrv)
+            epochCoord.start()
+            defer { epochCoord.stop() }
+            epochCoord.updateConfig(ControlBridgeConfig(enabled: true, remoteScreenEdge: .right, edgeResistancePx: 12, enableMultitouchPassThrough: true, mouseSensitivity: 1.0))
+            epochCoord.updatePeerConnection(activePeerID: "pk-p2", capability: remoteCap, epoch: 10)
+            epochCoord.syncForTesting()
+            try check(epochCoord.toggleRemoteControlNow() && epochCoord.currentRole == .controllingRemote(peerID: "pk-p2"), "Monotonic epoch coordinator failed to enter .controllingRemote(pk-p2)")
+            epochCoord.updatePeerConnection(activePeerID: nil, capability: nil, epoch: 9)
+            epochCoord.syncForTesting()
+            try check(epochCoord.currentRole == .controllingRemote(peerID: "pk-p2"), "Stale lower epoch (9 < 10) clear MUST NOT clobber active peer session (pk-p2)")
+            let capDown = ControlBridgeCapability(supported: true, hardwareBridgeReady: false, multitouchReady: true, keyboardReady: false, firmwareVersion: "v0.2")
+            epochCoord.updatePeerConnection(activePeerID: "pk-p2", capability: capDown, epoch: 10)
+            epochCoord.syncForTesting()
+            try check(epochCoord.currentRole == .idle, "Same-epoch (10) capability downgrade must exit controlling session cleanly")
+            epochCoord.updatePeerConnection(activePeerID: "pk-p2", capability: remoteCap, epoch: 10)
+            epochCoord.updatePeerConnection(activePeerID: nil, capability: nil, epoch: 11)
+            epochCoord.syncForTesting()
+            try check(epochCoord.currentRole == .idle, "Higher-epoch (11) disconnect must clear active peer cleanly")
+            epochCoord.stop()
+        }
+
+        // 27. S2-1 (FIN callback failure orphan ACK prune) & S2-2 (RawV3TestPeerSession multi-thread serialization)
+        run("27. S2-1 Server FIN callback failure ACK prune & S2-2 multi-thread sendEncrypted stress") {
+            let code = "S2-HYGIENE-27"
+            let (srvID, srvKey) = makeCryptoIdentity(name: "S2Srv")
+            let (cliID, cliKey) = makeCryptoIdentity(name: "S2Cli")
+            let port: UInt16 = 44022
+            let srv = LinkManager(localIdentity: srvID, config: LinkConfig(listenPort: port, pairingCode: code), deviceSigningKey: srvKey, enableBonjour: false)
+            let cli = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: port + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: port), deviceSigningKey: cliKey, enableBonjour: false)
+            let sCol = SyncCollector(); let cCol = SyncCollector()
+            srv.delegate = sCol; cli.delegate = cCol
+            srv.start(); Thread.sleep(forTimeInterval: 0.15); cli.start()
+            defer { cli.stop(); srv.stop() }
+            try check(sCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "S2-1 connect failed")
+
+            guard let sim = srv.simulateServerUpgradeProbeFailureDuringFINForTesting(clearAwaitingFlagBeforeDrop: true) else {
+                throw TestFailure(message: "simulateServerUpgradeProbeFailureDuringFINForTesting(clearAwaitingFlagBeforeDrop: true) failed")
+            }
+            try check(sim.queuedBefore == 1 && sim.queuedAfter == 0 && sim.activeCleared, "S2-1 callback failure MUST prune orphan ACK even after clearing awaitingServerUpgradeFIN, got \(sim)")
+
+            // S2-2: Concurrent multi-thread RawV3TestPeerSession.sendEncrypted burst must produce ZERO replayDetected!
+            let port2: UInt16 = 44024
+            let q2 = DispatchQueue(label: "test.s22")
+            let listener2 = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: port2)!)
+            let sess2 = LockedBox<RawV3TestPeerSession?>(nil)
+            let readySem2 = DispatchSemaphore(value: 0)
+            listener2.newConnectionHandler = { conn in
+                let s = RawV3TestPeerSession(conn: conn, queue: q2, serverIdentity: srvID, serverKey: srvKey, pairingCode: code) { sess, frame in
+                    if frame.type == .ping { sess.sendEncrypted(type: .pong, payload: frame.payload); readySem2.signal() }
+                }
+                sess2.value = s; s.start()
+            }
+            listener2.start(queue: q2)
+            try waitListenerReady(listener2)
+            defer { listener2.cancel(); sess2.value?.close() }
+
+            let cli2 = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: 44025, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: port2), deviceSigningKey: cliKey, enableBonjour: false)
+            let c2Col = SyncCollector()
+            cli2.delegate = c2Col
+            cli2.start()
+            defer { cli2.stop() }
+            try check(readySem2.wait(timeout: .now() + 5.0) == .success, "S2-2 test peer connect failed")
+
+            let group = DispatchGroup()
+            for _ in 0..<4 {
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    for _ in 0..<50 {
+                        sess2.value?.sendEncrypted(type: .controlReserved, payload: ControlBridgeCodec.encode(.keepalive))
+                    }
+                    group.leave()
+                }
+            }
+            try check(group.wait(timeout: .now() + 5.0) == .success, "S2-2 concurrent burst timed out")
+            let recvDeadline = Date().addingTimeInterval(4.0)
+            while Date() < recvDeadline && c2Col.bridgePayloads.count < 200 {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            try check(c2Col.bridgePayloads.count == 200, "S2-2 expected all 200 concurrent frames without replayDetected drop, got \(c2Col.bridgePayloads.count)")
         }
 
         print("\n=== MacLinkSelftest Summary: \(passed) PASSED, \(failed) FAILED ===")

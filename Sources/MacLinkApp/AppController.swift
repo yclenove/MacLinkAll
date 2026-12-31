@@ -5,6 +5,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import MacLinkBridge
 import MacLinkClipboard
 import MacLinkContinuity
 import MacLinkNetwork
@@ -48,6 +49,8 @@ final class AppController: ObservableObject {
     @Published var pairingCodeReloadNeeded: Bool = false
     @Published var launchAtLogin: Bool = false
     @Published var remotePeerStatus: PeerStatusPayload?
+    @Published var bridgeHardwareStatus: BridgeHardwareStatus = BridgeHardwareStatus()
+    @Published var bridgeRoleState: BridgeRoleState = .idle
     @Published var selectedTab: Int = 0
     @Published var activeFileDropCount: Int = 0
 
@@ -59,6 +62,7 @@ final class AppController: ObservableObject {
     private let linkManager: LinkManager
     private let bleService = BLEKeepaliveService()
     private let clipboardEngine: ClipboardEngine
+    private let controlBridge = ControlBridgeCoordinator()
     private let hotkeyManager = GlobalHotkeyManager()
     private var lifecycleCoordinator: SystemLifecycleCoordinator?
     private let fileWorkQueue = DispatchQueue(label: "com.maclinkall.filedrop", qos: .userInitiated)
@@ -91,10 +95,12 @@ final class AppController: ObservableObject {
         }
     }
     private let authPolicySnapshot = AuthPolicySnapshot()
+    private let callbackSeq = PeerSessionCallbackTracker()
     private var activeDropIDs: Set<UUID> = []
     private var pendingDropTimers: [UUID: Task<Void, Never>] = [:]
     private var persistentAlertsByCategory: [PersistentAlertCategory: String] = [:]
     private var toastClearTask: Task<Void, Never>?
+    private var bridgePersistTask: Task<Void, Never>?
 
     private static let alertPriorityOrder: [PersistentAlertCategory] = [.keychain, .transfer, .continuity, .general]
 
@@ -145,7 +151,7 @@ final class AppController: ObservableObject {
         self.draftPairingCode = loaded.link.pairingCode
         self.draftManualPeerHost = loaded.link.manualPeerHost
 
-        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.12"
+        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.2.0"
         self.appVersionLabel = "v\(shortVer)"
 
         let identity = PeerIdentity(
@@ -182,6 +188,8 @@ final class AppController: ObservableObject {
     func startServices() {
         linkManager.start()
         clipboardEngine.start()
+        controlBridge.updateConfig(bridgeConfig(from: settings.bridge))
+        controlBridge.start()
         applyBLEConfig()
         applyHotkeyConfig()
         onAlertStateChanged?(persistentAlertMessage != nil)
@@ -189,6 +197,7 @@ final class AppController: ObservableObject {
         lifecycleCoordinator = SystemLifecycleCoordinator(
             onWillSleep: { [weak self] in
                 guard let self else { return }
+                self.controlBridge.handleSystemWillSleep()
                 self.clipboardEngine.handleSystemWillSleep()
                 self.bleService.handleSystemWillSleep()
                 self.linkManager.handleSystemWillSleep()
@@ -206,14 +215,23 @@ final class AppController: ObservableObject {
     func stopServices() {
         lifecycleCoordinator?.stop()
         lifecycleCoordinator = nil
+        bridgePersistTask?.cancel()
+        bridgePersistTask = nil
         for (_, task) in pendingDropTimers { task.cancel() }
         pendingDropTimers.removeAll()
         activeDropIDs.removeAll()
         activeFileDropCount = 0
         hotkeyManager.unregister()
+        _ = callbackSeq.resetSession()
+        remotePeerStatus = nil
+        let hadActiveBridgeSession = controlBridge.stopAndReturnWasActive()
         clipboardEngine.stop()
         bleService.stop()
-        linkManager.stop()
+        if hadActiveBridgeSession {
+            linkManager.stop(gracefulFlushMs: 50)
+        } else {
+            linkManager.stop()
+        }
     }
 
     func refreshSystemStateAsync() {
@@ -233,6 +251,7 @@ final class AppController: ObservableObject {
         reEvaluateLegacyMigrationLockIfNeeded()
         authPolicySnapshot.update(from: settings)
         clipboardEngine.settings = settings.clipboard
+        controlBridge.updateConfig(bridgeConfig(from: settings.bridge))
         linkManager.setConcealedSyncEnabled(settings.clipboard.syncConcealedPasswords)
         linkManager.updateConfig(settings.link)
         applyBLEConfig()
@@ -257,6 +276,28 @@ final class AppController: ObservableObject {
         settings = candidate
         authPolicySnapshot.update(from: settings)
         linkManager.updateConfig(settings.link)
+    }
+
+    func applyBridgeSettings(persistImmediately: Bool = true) {
+        settings.bridge.edgeResistancePx = BridgeSettings.clampedEdgeResistance(settings.bridge.edgeResistancePx)
+        settings.bridge.mouseSensitivity = BridgeSettings.clampedSensitivity(settings.bridge.mouseSensitivity)
+        controlBridge.updateConfig(bridgeConfig(from: settings.bridge))
+        bridgePersistTask?.cancel()
+        if persistImmediately {
+            broadcastLocalStatus()
+            if !settings.settingsCorruptionLocked && !settings.saveNonSecretSettings() {
+                setPersistentAlert("设置持久化失败（UserDefaults 写入未确认），请检查磁盘空间与权限", category: .general)
+            }
+        } else {
+            bridgePersistTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let self, !Task.isCancelled else { return }
+                self.broadcastLocalStatus()
+                if !self.settings.settingsCorruptionLocked && !self.settings.saveNonSecretSettings() {
+                    self.setPersistentAlert("设置持久化失败（UserDefaults 写入未确认），请检查磁盘空间与权限", category: .general)
+                }
+            }
+        }
     }
 
     private func generateDifferentRandomPairingCode() -> String {
@@ -292,6 +333,7 @@ final class AppController: ObservableObject {
         authPolicySnapshot.update(from: settings)
         let savedDefaults = settings.settingsCorruptionLocked ? false : settings.saveNonSecretSettings()
         clipboardEngine.settings = settings.clipboard
+        controlBridge.updateConfig(bridgeConfig(from: settings.bridge))
         linkManager.setConcealedSyncEnabled(settings.clipboard.syncConcealedPasswords)
         linkManager.updateConfig(settings.link)
         if settings.settingsCorruptionLocked {
@@ -538,6 +580,20 @@ final class AppController: ObservableObject {
         authPolicySnapshot.update(from: settings)
         let savedDefaults = settings.saveNonSecretSettings()
         linkManager.updateConfig(settings.link)
+        let isActiveTarget = (linkManager.activeConnectionSummary?.peerID == peerID)
+        let isGloballyLocked = settings.settingsCorruptionLocked
+            || settings.link.legacyIdentityMigrationRequired
+            || settings.hasLegacyRevokedPeers
+        if isGloballyLocked {
+            let resetEpoch = callbackSeq.resetSession()
+            remotePeerStatus = nil
+            controlBridge.updatePeerConnection(activePeerID: nil, capability: nil, epoch: resetEpoch)
+        } else if isActiveTarget || linkManager.activeConnectionSummary == nil {
+            if let invalidatedEpoch = callbackSeq.invalidateSessionIfPeerMatchesOrDisconnected(peerID: peerID) {
+                remotePeerStatus = nil
+                controlBridge.updatePeerConnection(activePeerID: nil, capability: nil, epoch: invalidatedEpoch)
+            }
+        }
         if !savedDefaults {
             setPersistentAlert("已内存撤销「\(name)」，但吊销名单持久化失败，请检查磁盘空间与权限", category: .keychain)
         } else {
@@ -564,6 +620,9 @@ final class AppController: ObservableObject {
         authPolicySnapshot.update(from: settings)
         // Persist & enforce revocations immediately even if Keychain rotation below fails!
         let revokedPersisted = settings.saveNonSecretSettings()
+        let resetEpoch = callbackSeq.resetSession()
+        remotePeerStatus = nil
+        controlBridge.updatePeerConnection(activePeerID: nil, capability: nil, epoch: resetEpoch)
         linkManager.updateConfig(settings.link)
 
         let newCode = generateDifferentRandomPairingCode()
@@ -945,6 +1004,51 @@ final class AppController: ObservableObject {
         clipboardEngine.isPeerAuthorizedProvider = { [weak self] peerID in
             self?.authPolicySnapshot.isAuthorized(peerID) ?? false
         }
+
+        controlBridge.onSendBridgeMessage = { [weak self] message, targetPeerID in
+            guard let self else { return }
+            let data = ControlBridgeCodec.encode(message)
+            self.linkManager.sendControlBridgePayload(data, droppable: message.isDroppable, expectedPeerID: targetPeerID)
+        }
+        controlBridge.onRoleStateChanged = { [weak self] role in
+            Task { @MainActor [weak self] in
+                self?.bridgeRoleState = role
+            }
+        }
+        controlBridge.onHardwareStatusChanged = { [weak self] status in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.bridgeHardwareStatus = status
+                self.broadcastLocalStatus()
+            }
+        }
+        controlBridge.onNotice = { [weak self] msg in
+            Task { @MainActor [weak self] in
+                self?.showToast(msg)
+            }
+        }
+    }
+
+    func toggleRemoteControlBridge() {
+        _ = controlBridge.toggleRemoteControlNow()
+    }
+
+    func triggerBridgeReleaseAll() {
+        controlBridge.triggerEmergencyReleaseAll()
+    }
+
+    func refreshBridgeHardwareStatus() {
+        controlBridge.refreshHardwareStatus()
+    }
+
+    private func bridgeConfig(from s: BridgeSettings) -> ControlBridgeConfig {
+        ControlBridgeConfig(
+            enabled: s.enabled,
+            remoteScreenEdge: s.remoteScreenEdge,
+            edgeResistancePx: s.edgeResistancePx,
+            enableMultitouchPassThrough: s.enableMultitouchPassThrough,
+            mouseSensitivity: s.mouseSensitivity
+        )
     }
 
     private func applyBLEConfig() {
@@ -977,7 +1081,8 @@ final class AppController: ObservableObject {
             linkTier: active.tier,
             bleKeepaliveActive: bleStatus.isHealthy,
             universalClipboardDecoupled: diagnostics.universalClipboardDisabled,
-            wifiBandWarning: diagnostics.wifiWarning
+            wifiBandWarning: diagnostics.wifiWarning,
+            bridgeCapability: controlBridge.localCapability
         )
         linkManager.sendPeerStatus(status)
     }
@@ -1040,8 +1145,33 @@ final class AppController: ObservableObject {
 
 extension AppController: LinkManagerDelegate {
     nonisolated func linkManager(_ manager: LinkManager, didUpdateState state: ConnectionState) {
+        let activeSummaryPeerID = manager.activeConnectionSummary?.peerID
+        let transition: PeerSessionCallbackTracker.StateTransition
+        switch state {
+        case .connected(let peerID, _, _, _, _):
+            if activeSummaryPeerID == peerID {
+                if authPolicySnapshot.isAuthorized(peerID) {
+                    transition = callbackSeq.recordConnectedAuthorized(peerID: peerID)
+                    if transition.sessionChanged {
+                        controlBridge.updateActivePeerID(peerID, epoch: transition.sessionEpoch)
+                    }
+                } else {
+                    transition = callbackSeq.recordDisconnectedOrUnauthorized()
+                    controlBridge.updatePeerConnection(activePeerID: nil, capability: nil, epoch: transition.sessionEpoch)
+                }
+            } else if activeSummaryPeerID == nil {
+                transition = callbackSeq.recordDisconnectedOrUnauthorized()
+                controlBridge.updatePeerConnection(activePeerID: nil, capability: nil, epoch: transition.sessionEpoch)
+            } else {
+                return
+            }
+        default:
+            guard activeSummaryPeerID == nil else { return }
+            transition = callbackSeq.recordDisconnectedOrUnauthorized()
+            controlBridge.updatePeerConnection(activePeerID: nil, capability: nil, epoch: transition.sessionEpoch)
+        }
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.callbackSeq.isLatestStateSeq(transition.stateSeq) else { return }
             if case .connected(let peerID, let peerName, _, _, _) = state {
                 // N08 fix: Ignore stale queued `.connected` notifications for revoked, migration-locked, or superseded peers!
                 guard !self.settings.settingsCorruptionLocked,
@@ -1050,8 +1180,16 @@ extension AppController: LinkManagerDelegate {
                       !self.settings.link.revokedPeerIDs.contains(peerID),
                       self.linkManager.activeConnectionSummary?.peerID == peerID,
                       (!self.settings.link.requireTrustedPeersOnly || self.settings.link.trustedPeerIDs.contains(peerID)) else {
+                    if let invalidatedEpoch = self.callbackSeq.invalidateSessionIfMatching(epoch: transition.sessionEpoch) {
+                        self.remotePeerStatus = nil
+                        self.controlBridge.updatePeerConnection(activePeerID: nil, capability: nil, epoch: invalidatedEpoch)
+                    }
                     return
                 }
+                self.remotePeerStatus = self.callbackSeq.authoritativePeerStatus(
+                    forSessionEpoch: transition.sessionEpoch,
+                    peerID: peerID
+                )
                 self.connectionState = state
                 self.onIconStateChanged?(state)
                 if self.settings.trustedPeers[peerID] != peerName || !self.settings.link.trustedPeerIDs.contains(peerID) {
@@ -1065,6 +1203,8 @@ extension AppController: LinkManagerDelegate {
                 self.broadcastLocalStatus()
                 return
             }
+            guard self.linkManager.activeConnectionSummary == nil else { return }
+            self.remotePeerStatus = nil
             self.connectionState = state
             self.onIconStateChanged?(state)
         }
@@ -1149,9 +1289,36 @@ extension AppController: LinkManagerDelegate {
         }
     }
 
-    nonisolated func linkManager(_ manager: LinkManager, didReceivePeerStatus status: PeerStatusPayload) {
-        Task { @MainActor [weak self] in
-            self?.remotePeerStatus = status
+    nonisolated func linkManager(_ manager: LinkManager, didReceivePeerStatus status: PeerStatusPayload, fromPeerID peerID: String) {
+        guard authPolicySnapshot.isAuthorized(peerID),
+              manager.activeConnectionSummary?.peerID == peerID else {
+            return
         }
+        let token = callbackSeq.recordPeerStatus(peerID: peerID, status: status)
+        controlBridge.updatePeerConnection(activePeerID: peerID, capability: status.bridgeCapability, epoch: token.sessionEpoch)
+        Task { @MainActor [weak self] in
+            guard let self,
+                  self.callbackSeq.isLatestStatus(seq: token.statusSeq, sessionEpoch: token.sessionEpoch),
+                  self.isConnected,
+                  let activeID = self.linkManager.activeConnectionSummary?.peerID,
+                  activeID == peerID,
+                  self.authPolicySnapshot.isAuthorized(peerID),
+                  !self.settings.settingsCorruptionLocked,
+                  !self.settings.link.legacyIdentityMigrationRequired,
+                  !self.settings.hasLegacyRevokedPeers,
+                  !self.settings.link.revokedPeerIDs.contains(peerID),
+                  (!self.settings.link.requireTrustedPeersOnly || self.settings.link.trustedPeerIDs.contains(peerID)) else {
+                return
+            }
+            self.remotePeerStatus = status
+        }
+    }
+
+    nonisolated func linkManager(_ manager: LinkManager, didReceiveControlBridgePayload payload: Data, fromPeerID peerID: String) {
+        guard authPolicySnapshot.isAuthorized(peerID),
+              let msg = try? ControlBridgeCodec.decode(payload) else {
+            return
+        }
+        controlBridge.handleIncomingMessage(msg, fromPeerID: peerID)
     }
 }

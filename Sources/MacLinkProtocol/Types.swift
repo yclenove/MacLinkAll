@@ -33,6 +33,12 @@ public enum MacLinkConstants {
     public static let maxAckPayloadBytes: Int = 16 * 1024 // 16 KiB cap for FileDropAck control frames (F16)
     public static let maxAckErrorLength: Int = 512
     public static let maxAckSavedPathLength: Int = 2048
+    public static let maxControlBridgePayloadBytes: Int = 256
+    public static let maxQueuedDroppableBridgeFrames: Int = 32
+    public static let maxQueuedReliableBridgeFrames: Int = 64
+    public static let maxPeerStatusPayloadBytes: Int = 4 * 1024
+    public static let maxPeerStatusStringLength: Int = 128
+    public static let maxBridgeFirmwareVersionLength: Int = 64
     public static let outboundStallTimeoutSeconds: TimeInterval = 30.0
     public static let largeLaneMaxStarvationSeconds: TimeInterval = 10.0 // F09: prevent receiver 45s timeout during heavy small-clip traffic
     public static let smallFramesPerFairLargeChunk: Int = 3
@@ -498,18 +504,35 @@ public struct PeerStatusPayload: Codable, Sendable {
     public let bleKeepaliveActive: Bool
     public let universalClipboardDecoupled: Bool
     public let wifiBandWarning: String?
+    public let bridgeCapability: ControlBridgeCapability?
+
+    enum CodingKeys: String, CodingKey {
+        case interfaceName, linkTier, bleKeepaliveActive, universalClipboardDecoupled, wifiBandWarning, bridgeCapability
+    }
 
     public init(
         interfaceName: String,
         linkTier: LinkTier,
         bleKeepaliveActive: Bool,
         universalClipboardDecoupled: Bool,
-        wifiBandWarning: String? = nil
+        wifiBandWarning: String? = nil,
+        bridgeCapability: ControlBridgeCapability? = nil
     ) {
         self.interfaceName = interfaceName
         self.linkTier = linkTier
         self.bleKeepaliveActive = bleKeepaliveActive
         self.universalClipboardDecoupled = universalClipboardDecoupled
         self.wifiBandWarning = wifiBandWarning
+        self.bridgeCapability = bridgeCapability
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.interfaceName = try c.decode(String.self, forKey: .interfaceName)
+        self.linkTier = try c.decode(LinkTier.self, forKey: .linkTier)
+        self.bleKeepaliveActive = try c.decode(Bool.self, forKey: .bleKeepaliveActive)
+        self.universalClipboardDecoupled = try c.decode(Bool.self, forKey: .universalClipboardDecoupled)
+        self.wifiBandWarning = try c.decodeIfPresent(String.self, forKey: .wifiBandWarning)
+        self.bridgeCapability = try c.decodeIfPresent(ControlBridgeCapability.self, forKey: .bridgeCapability)
     }
 }

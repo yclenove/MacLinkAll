@@ -3,6 +3,7 @@
 // Licensed under GNU GPL v3.0 (see LICENSE)
 
 import AppKit
+import MacLinkBridge
 import MacLinkClipboard
 import MacLinkContinuity
 import MacLinkNetwork
@@ -652,10 +653,118 @@ struct MenuPopoverView: View {
                     .padding(4)
                 }
 
-                Text("阶段 2 预留：ESP32-S3 免驱妙控板 (05AC:0265) 穿屏手势桥 · 待硬件接入")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-                    .padding(.horizontal, 2)
+                // Phase 2: ESP32-S3 Independent Dual-Screen Keyboard/Mouse & Multi-Touch Bridge
+                GroupBox("独立双屏键鼠穿屏（ESP32-S3 硬件桥）") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(controller.bridgeHardwareStatus.mtDriverReady ? Color.green : Color.secondary)
+                                .frame(width: 7, height: 7)
+                            Text(controller.bridgeHardwareStatus.connected
+                                 ? "本机桥：\(controller.bridgeHardwareStatus.serial) (\(controller.bridgeHardwareStatus.firmwareVersion))\(controller.bridgeHardwareStatus.mtDriverReady ? " · 就绪" : " · 等待驱动")"
+                                 : "本机桥：未检测到 ESP32-S3 硬件桥")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("刷新") { controller.refreshBridgeHardwareStatus() }
+                                .font(.caption2)
+                                .buttonStyle(.plain)
+                                .foregroundStyle(.blue)
+                        }
+
+                        if let cap = controller.remotePeerStatus?.bridgeCapability {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(cap.hardwareBridgeReady ? Color.green : Color.orange)
+                                    .frame(width: 7, height: 7)
+                                Text(cap.hardwareBridgeReady
+                                     ? "对端硬件桥已就绪（推边或点击下方按钮穿屏）"
+                                     : "对端尚未接入或尚未开启硬件桥")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Toggle("启用独立双屏键鼠穿屏（禁屏幕镜像）", isOn: Binding(
+                            get: { controller.settings.bridge.enabled },
+                            set: {
+                                controller.settings.bridge.enabled = $0
+                                controller.applyBridgeSettings(persistImmediately: true)
+                            }
+                        ))
+                        .font(.caption)
+
+                        if controller.settings.bridge.enabled {
+                            HStack {
+                                Text("对端位置")
+                                    .font(.caption)
+                                Spacer()
+                                Picker("", selection: Binding(
+                                    get: { controller.settings.bridge.remoteScreenEdge },
+                                    set: {
+                                        controller.settings.bridge.remoteScreenEdge = $0
+                                        controller.applyBridgeSettings(persistImmediately: true)
+                                    }
+                                )) {
+                                    ForEach(ScreenEdge.allCases, id: \.self) { edge in
+                                        Text(edge.chineseLabel).tag(edge)
+                                    }
+                                }
+                                .labelsHidden()
+                                .frame(maxWidth: 120)
+                            }
+
+                            Toggle("原生多指手势透传（捏合 / 切屏 / 调度中心）", isOn: Binding(
+                                get: { controller.settings.bridge.enableMultitouchPassThrough },
+                                set: {
+                                    controller.settings.bridge.enableMultitouchPassThrough = $0
+                                    controller.applyBridgeSettings(persistImmediately: true)
+                                }
+                            ))
+                            .font(.caption)
+
+                            HStack {
+                                Text("光标灵敏度 \(String(format: "%.1fx", controller.settings.bridge.mouseSensitivity))")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Slider(
+                                    value: Binding(
+                                        get: { controller.settings.bridge.mouseSensitivity },
+                                        set: {
+                                            controller.settings.bridge.mouseSensitivity = $0
+                                            controller.applyBridgeSettings(persistImmediately: false)
+                                        }
+                                    ),
+                                    in: 0.5...2.0,
+                                    step: 0.1,
+                                    onEditingChanged: { editing in
+                                        if !editing {
+                                            controller.applyBridgeSettings(persistImmediately: true)
+                                        }
+                                    }
+                                )
+                            }
+
+                            HStack(spacing: 6) {
+                                Button(bridgeActionButtonTitle) {
+                                    controller.toggleRemoteControlBridge()
+                                }
+                                .controlSize(.small)
+
+                                Button("释放全部按键") {
+                                    controller.triggerBridgeReleaseAll()
+                                }
+                                .controlSize(.small)
+                                .foregroundStyle(.orange)
+                            }
+
+                            Text("推向设定边缘即可穿屏；控制中按 ⌃⌥⌘Space 切回，紧急脱困按 ⌃⌥⌘Esc。")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .padding(4)
+                }
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 12)
@@ -684,6 +793,17 @@ struct MenuPopoverView: View {
     }
 
     // MARK: - Helpers
+
+    private var bridgeActionButtonTitle: String {
+        switch controller.bridgeRoleState {
+        case .idle:
+            return "立即穿屏控制"
+        case .controllingRemote:
+            return "切回本机 (⌃⌥⌘Space)"
+        case .receivingRemote:
+            return "断开远程接收"
+        }
+    }
 
     private var statusColor: Color {
         switch controller.connectionState {

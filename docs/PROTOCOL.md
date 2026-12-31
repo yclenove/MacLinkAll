@@ -67,10 +67,21 @@ All post-handshake frames use **AES-256-GCM**:
 | `0x24` | `transferCancel` | Bidirectional | Cancels an in-flight transfer and frees temp staging files |
 | `0x30` | `fileDropOffer` | Sender -> Peer | Disk-backed streaming direct transfer to `~/Downloads/MacLinkAll/<ts>-<shortID>/` |
 | `0x31` | `fileDropAck` | Peer -> Sender | Explicit delivery confirmation after atomic disk unpack |
-| `0x40` | `peerStatus` | Bidirectional | Active TCP interface, BLE keepalive state, Universal Clipboard status |
-| `0x80` | `controlReserved` | Bidirectional | **Reserved for Phase 2** (ESP32-S3 `05AC:0265` native multi-touch HID bridge) |
+| `0x40` | `peerStatus` | Bidirectional | Active TCP interface, BLE keepalive, Universal Clipboard, and optional `bridgeCapability` |
+| `0x80` | `controlReserved` | Bidirectional | **Phase 2 HID Bridge** (`ControlBridgeCodec v1`: independent dual-screen keyboard/mouse & MT2 multi-touch) |
 
-## 5. Multi-Representation Rich Text Envelope (`MLRT1`)
+## 5. Phase 2 Dual-Screen HID Bridge (`0x80` / `ControlBridgeCodec v1`)
+
+- Transport: Encrypted Protocol `v3` `0x80` (`controlReserved`) frames up to `256` bytes (`maxQueuedDroppableBridgeFrames = 32` for high-rate mouse/active-touch/keepalive and `maxQueuedReliableBridgeFrames = 64` for keyboard/consumer/lift frames, so `.fileDropAck`, `.transferCancel`, `.pong`, `.sessionEnter/Exit`, `.emergencyReleaseAll`, and multi-touch lift frames never starve).
+- Wire payload: `version (0x01) || opcode (UInt8) || compact LE fields`:
+  - `0x00` `keepalive` (droppable; sent every 200ms while inputs are held)
+  - `0x01` `sessionEnter(edge, normalizedPos 0..10000)` / `0x02` `sessionExit` / `0x03` `emergencyReleaseAll` / `0x20` `edgeReturn`
+  - `0x10` `mouse(buttons, dx Int16 LE, dy Int16 LE, wheelV Int8)` (droppable)
+  - `0x11` `multiTouch(buttons, flags, count <= 5, fingers x10B: x, y, id, state, type, major, minor, pressure)` (active frames droppable; lift/stop/empty frames non-droppable)
+  - `0x12` `keyboard(modifiers, count <= 6, USB Page 0x07 keycodes)` / `0x13` `consumerKey(usage UInt16 LE)`
+- Receiver hardware (`firmware/maclink_hid_bridge/`): ESP32-S3 enumerates `05AC:0265` (`MACLINK_S3_V2`) with 3 HID interfaces (IF0 MT2 mouse/multitouch, IF1 local-USB-only Actuator + `0xE0`/`0xE1`/`0xE2` bridge stream never exposed over network `0x80`, IF2 Boot-compatible Keyboard + Consumer Control) and a 500ms hardware dead-man watchdog.
+
+## 6. Multi-Representation Rich Text Envelope (`MLRT1`)
 
 - Magic: `"MLRT1"` (5 bytes)
 - Sequence of `(tag: UInt8, length: UInt32 BE, bytes)`:
@@ -78,7 +89,7 @@ All post-handshake frames use **AES-256-GCM**:
   - `0x02`: Raw HTML bytes (`public.html`)
   - `0x03`: Raw RTF bytes (`public.rtf`)
 
-## 6. Streaming Directory Archive Format (`MLAR1`)
+## 7. Streaming Directory Archive Format (`MLAR1`)
 
 - Header: `"MLAR1"` (5 bytes) + `entryCount` (`UInt32 BE`, backfilled after streaming write)
 - Per entry: `entryType` (`0` = file, `1` = dir) + `permissions` (`UInt16 BE & 0o777`) + `pathLen` (`UInt32 BE`) + validated UTF-8 relative path + `dataLen` (`UInt64 BE`) + raw bytes streamed in 256 KiB slices.

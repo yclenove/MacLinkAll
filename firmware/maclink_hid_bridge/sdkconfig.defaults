@@ -1,0 +1,10 @@
+# MacLinkAll Phase 2 ESP32-S3-N16R8 HID Bridge Firmware
+# Composite USB-OTG device:
+#   IF0 = Magic Trackpad 2 (05AC:0265) Mouse + Multitouch
+#   IF1 = MT2 Actuator + MacLink Live Bridge (0xE0/0xE1/0xE2)
+#   IF2 = HID Keyboard + Consumer Media Keys
+CONFIG_TINYUSB_HID_COUNT=3
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE="16MB"
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+CONFIG_FREERTOS_HZ=1000

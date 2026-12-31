@@ -14,6 +14,7 @@ let package = Package(
         .library(name: "MacLinkNetwork", targets: ["MacLinkNetwork"]),
         .library(name: "MacLinkContinuity", targets: ["MacLinkContinuity"]),
         .library(name: "MacLinkClipboard", targets: ["MacLinkClipboard"]),
+        .library(name: "MacLinkBridge", targets: ["MacLinkBridge"]),
     ],
     targets: [
         .target(
@@ -44,6 +45,13 @@ let package = Package(
                 .swiftLanguageMode(.v6),
             ]
         ),
+        .target(
+            name: "MacLinkBridge",
+            dependencies: ["MacLinkProtocol"],
+            swiftSettings: [
+                .swiftLanguageMode(.v6),
+            ]
+        ),
         .executableTarget(
             name: "MacLinkApp",
             dependencies: [
@@ -51,6 +59,7 @@ let package = Package(
                 "MacLinkNetwork",
                 "MacLinkContinuity",
                 "MacLinkClipboard",
+                "MacLinkBridge",
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v6),
@@ -63,6 +72,7 @@ let package = Package(
                 "MacLinkNetwork",
                 "MacLinkContinuity",
                 "MacLinkClipboard",
+                "MacLinkBridge",
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v6),
@@ -74,6 +84,7 @@ let package = Package(
                 "MacLinkProtocol",
                 "MacLinkNetwork",
                 "MacLinkClipboard",
+                "MacLinkBridge",
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v6),

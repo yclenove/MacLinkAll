@@ -7,6 +7,49 @@ import MacLinkClipboard
 import MacLinkNetwork
 import MacLinkProtocol
 
+struct BridgeSettings: Codable, Equatable {
+    var enabled: Bool = false
+    var remoteScreenEdge: ScreenEdge = .right
+    var edgeResistancePx: Double = 12
+    var enableMultitouchPassThrough: Bool = true
+    var mouseSensitivity: Double = 1.0
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, remoteScreenEdge, edgeResistancePx, enableMultitouchPassThrough, mouseSensitivity
+    }
+
+    init(
+        enabled: Bool = false,
+        remoteScreenEdge: ScreenEdge = .right,
+        edgeResistancePx: Double = 12,
+        enableMultitouchPassThrough: Bool = true,
+        mouseSensitivity: Double = 1.0
+    ) {
+        self.enabled = enabled
+        self.remoteScreenEdge = remoteScreenEdge
+        self.edgeResistancePx = Self.clampedEdgeResistance(edgeResistancePx)
+        self.enableMultitouchPassThrough = enableMultitouchPassThrough
+        self.mouseSensitivity = Self.clampedSensitivity(mouseSensitivity)
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? false
+        self.remoteScreenEdge = (try? c.decode(ScreenEdge.self, forKey: .remoteScreenEdge)) ?? .right
+        self.edgeResistancePx = Self.clampedEdgeResistance((try? c.decode(Double.self, forKey: .edgeResistancePx)) ?? 12)
+        self.enableMultitouchPassThrough = (try? c.decode(Bool.self, forKey: .enableMultitouchPassThrough)) ?? true
+        self.mouseSensitivity = Self.clampedSensitivity((try? c.decode(Double.self, forKey: .mouseSensitivity)) ?? 1.0)
+    }
+
+    static func clampedEdgeResistance(_ raw: Double) -> Double {
+        raw.isFinite ? min(max(raw, 4.0), 48.0) : 12.0
+    }
+
+    static func clampedSensitivity(_ raw: Double) -> Double {
+        raw.isFinite ? min(max(raw, 0.5), 2.0) : 1.0
+    }
+}
+
 struct AppSettings: Codable, Equatable {
     var schemaVersion: Int
     var localPeerID: String
@@ -14,6 +57,7 @@ struct AppSettings: Codable, Equatable {
     var clipboard: ClipboardSettings
     var bleKeepaliveEnabled: Bool
     var bleIntervalSeconds: Double
+    var bridge: BridgeSettings = BridgeSettings()
     /// Persistent map of previously paired peerID -> deviceName
     var trustedPeers: [String: String]
     /// N01: Optional persisted reason when upgrading from legacy non-`pk-` revocations or strict allowlist
@@ -26,11 +70,11 @@ struct AppSettings: Codable, Equatable {
         link.revokedPeerIDs.contains { !PairingCrypto.isCryptographicPeerID($0) }
     }
 
-    static let currentSchemaVersion = 8
+    static let currentSchemaVersion = 9
     private static let storageKey = "dev.maclinkall.settings.v1"
 
     enum CodingKeys: String, CodingKey {
-        case schemaVersion, localPeerID, link, clipboard, bleKeepaliveEnabled, bleIntervalSeconds, trustedPeers, legacyMigrationReason
+        case schemaVersion, localPeerID, link, clipboard, bleKeepaliveEnabled, bleIntervalSeconds, bridge, trustedPeers, legacyMigrationReason
     }
 
     init(
@@ -40,6 +84,7 @@ struct AppSettings: Codable, Equatable {
         clipboard: ClipboardSettings,
         bleKeepaliveEnabled: Bool,
         bleIntervalSeconds: Double,
+        bridge: BridgeSettings = BridgeSettings(),
         trustedPeers: [String: String] = [:],
         legacyMigrationReason: LegacyMigrationReason? = nil,
         settingsCorruptionLocked: Bool = false
@@ -50,6 +95,7 @@ struct AppSettings: Codable, Equatable {
         self.clipboard = clipboard
         self.bleKeepaliveEnabled = bleKeepaliveEnabled
         self.bleIntervalSeconds = bleIntervalSeconds
+        self.bridge = bridge
         self.trustedPeers = trustedPeers
         self.legacyMigrationReason = legacyMigrationReason
         self.settingsCorruptionLocked = settingsCorruptionLocked
@@ -70,6 +116,7 @@ struct AppSettings: Codable, Equatable {
         self.clipboard = clip
         self.bleKeepaliveEnabled = (try? c.decode(Bool.self, forKey: .bleKeepaliveEnabled)) ?? true
         self.bleIntervalSeconds = (try? c.decode(Double.self, forKey: .bleIntervalSeconds)) ?? 8.0
+        self.bridge = c.contains(.bridge) ? ((try? c.decode(BridgeSettings.self, forKey: .bridge)) ?? BridgeSettings()) : BridgeSettings()
         self.trustedPeers = c.contains(.trustedPeers) ? try c.decode([String: String].self, forKey: .trustedPeers) : [:]
         self.legacyMigrationReason = c.contains(.legacyMigrationReason)
             ? try c.decodeIfPresent(LegacyMigrationReason.self, forKey: .legacyMigrationReason)
