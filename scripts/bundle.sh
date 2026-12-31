@@ -14,8 +14,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="MacLinkAll"
 BUNDLE_ID="dev.maclinkall.app"
-VERSION="0.1.6"
-BUILD_NUM="7"
+VERSION="0.1.7"
+BUILD_NUM="8"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 FINAL_APP="$DIST_DIR/$APP_NAME.app"
 

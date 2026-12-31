@@ -11,7 +11,7 @@ import Foundation
 /// 4) Origin PeerID + transferID + HLC filtering
 public final class LoopGuard: @unchecked Sendable {
     private let lock = NSLock()
-    private let localPeerID: String
+    private var localPeerID: String
     private let remoteEchoTTL: TimeInterval
     private let transferTTL: TimeInterval
     private let writeGraceWindow: TimeInterval
@@ -36,6 +36,13 @@ public final class LoopGuard: @unchecked Sendable {
         self.remoteEchoTTL = remoteEchoTTL
         self.transferTTL = transferTTL
         self.writeGraceWindow = writeGraceWindow
+    }
+
+    /// F10: Updates local peerID after recovering persisted Ed25519 device identity from Keychain.
+    public func updateLocalPeerID(_ newPeerID: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        localPeerID = newPeerID
     }
 
     /// Resets the baseline `changeCount` (used on startup, resume from pause, and wake from sleep).

@@ -395,6 +395,12 @@ struct MenuPopoverView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 6))
                         }
 
+                        if controller.settings.link.requireTrustedPeersOnly && controller.settings.trustedPeers.isEmpty {
+                            Text("提示：当前已开启严格白名单且信任列表为空，请先关闭该开关完成新设备配对。")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+
                         if controller.settings.link.legacyIdentityMigrationRequired {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(controller.settings.legacyMigrationReason == .legacyStrictAllowlist
@@ -402,15 +408,28 @@ struct MenuPopoverView: View {
                                      : "检测到旧版设备吊销记录，为防止已撤销设备自动重连已暂锁网络：")
                                     .font(.caption2)
                                     .foregroundStyle(.orange)
-                                HStack(spacing: 6) {
-                                    Button("轮换新配对码（推荐）") {
-                                        controller.completeLegacyMigrationByRotatingCode()
+                                if controller.settings.legacyMigrationReason == .legacyStrictAllowlist {
+                                    HStack(spacing: 6) {
+                                        Button("转为默认模式并连接（推荐）") {
+                                            controller.completeStrictAllowlistMigrationBySwitchingToDefault()
+                                        }
+                                        .controlSize(.mini)
+                                        Button("清空旧白名单") {
+                                            controller.acknowledgeAndClearLegacyMigration()
+                                        }
+                                        .controlSize(.mini)
                                     }
-                                    .controlSize(.mini)
-                                    Button(controller.settings.legacyMigrationReason == .legacyStrictAllowlist ? "清空旧白名单" : "忽略旧吊销") {
-                                        controller.acknowledgeAndClearLegacyMigration()
+                                } else {
+                                    HStack(spacing: 6) {
+                                        Button("轮换新配对码（推荐）") {
+                                            controller.completeLegacyMigrationByRotatingCode()
+                                        }
+                                        .controlSize(.mini)
+                                        Button("忽略旧吊销") {
+                                            controller.acknowledgeAndClearLegacyMigration()
+                                        }
+                                        .controlSize(.mini)
                                     }
-                                    .controlSize(.mini)
                                 }
                             }
                             .padding(6)

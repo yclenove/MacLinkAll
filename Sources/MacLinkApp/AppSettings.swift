@@ -95,7 +95,7 @@ struct AppSettings: Codable, Equatable {
         return String(chars.prefix(4)) + "-" + String(chars.suffix(4))
     }
 
-    static func load() -> (settings: AppSettings, keychainWarning: String?) {
+    static func load() -> (settings: AppSettings, keychainWarning: String?, pairingCodeKnownAtLoad: Bool) {
         var loaded: AppSettings
         if let data = UserDefaults.standard.data(forKey: storageKey),
            let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
@@ -105,8 +105,9 @@ struct AppSettings: Codable, Equatable {
         }
 
         var warning: String? = nil
-        // S1-16 + F15 fix: NEVER persist plaintext pairingCode to UserDefaults, NEVER overwrite Keychain on read error,
-        // and NEVER silently ignore Keychain write failures during startup!
+        var pairingCodeKnown = true
+        // S1-16 + F15 + N01 fix: NEVER persist plaintext pairingCode to UserDefaults, NEVER overwrite Keychain on read error,
+        // and explicitly track `pairingCodeKnownAtLoad` so re-entering the old code after read failure NEVER clears legacy revocations!
         switch KeychainHelper.loadPairingCode() {
         case .found(let code) where !code.isEmpty:
             loaded.link.pairingCode = code
@@ -120,6 +121,7 @@ struct AppSettings: Codable, Equatable {
             }
         case .failed(let status):
             loaded.link.pairingCode = ""
+            pairingCodeKnown = false
             warning = "钥匙串读取失败（OSStatus \(status)），请解锁本机钥匙串后重启或重新输入配对码"
         }
 
@@ -148,7 +150,7 @@ struct AppSettings: Codable, Equatable {
         loaded.schemaVersion = currentSchemaVersion
         // Keychain already saved above if needed; only persist scrubbed non-secret settings to UserDefaults
         _ = loaded.save(persistPairingCodeToKeychain: false)
-        return (loaded, warning)
+        return (loaded, warning, pairingCodeKnown)
     }
 
     /// Saves non-secret settings to UserDefaults (pairingCode is ALWAYS scrubbed!) and optionally writes pairingCode to Keychain.

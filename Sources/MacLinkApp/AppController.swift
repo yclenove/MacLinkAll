@@ -53,6 +53,8 @@ final class AppController: ObservableObject {
     let appVersionLabel: String
 
     private var deviceSigningKey: Curve25519.Signing.PrivateKey?
+    /// N01 fix: Tracks whether `settings.link.pairingCode` came from a verified Keychain read/write (false if load failed!)
+    private var pairingCodeKnown: Bool
     private let concealedPolicy: ConcealedPolicyState
     private let linkManager: LinkManager
     private let bleService = BLEKeepaliveService()
@@ -76,7 +78,8 @@ final class AppController: ObservableObject {
     }
 
     init() {
-        var (loaded, kcWarn) = AppSettings.load()
+        var (loaded, kcWarn, pairingKnown) = AppSettings.load()
+        self.pairingCodeKnown = pairingKnown
         let deviceName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
         let osVer = ProcessInfo.processInfo.operatingSystemVersionString
         let sharedConcealedPolicy = ConcealedPolicyState(enabled: loaded.clipboard.syncConcealedPasswords)
@@ -220,10 +223,12 @@ final class AppController: ObservableObject {
             setPersistentAlert("钥匙串保存失败（OSStatus \(status)），原配对码与当前连接配置保持未变，请修复钥匙串访问权限后重试", category: .keychain)
             return
         }
-        let didRotateCode = !trimmed.utf8.elementsEqual(settings.link.pairingCode.utf8)
+        // N01 fix: NEVER treat re-entering a code after Keychain read failure as a verified credential rotation!
+        let didRotateCode = pairingCodeKnown && !trimmed.utf8.elementsEqual(settings.link.pairingCode.utf8)
+        pairingCodeKnown = true
         settings.link.pairingCode = trimmed
         draftPairingCode = trimmed
-        // N01: Rotating to a genuinely NEW pairing code resolves legacy revoked-peer migration lock safely!
+        // N01: Rotating to a genuinely NEW pairing code (when old code was known) resolves legacy revoked-peer migration lock safely!
         if didRotateCode && settings.link.legacyIdentityMigrationRequired && settings.legacyMigrationReason == .legacyRevokedPeers {
             settings.link.revokedPeerIDs = settings.link.revokedPeerIDs.filter { PairingCrypto.isCryptographicPeerID($0) }
             settings.link.legacyIdentityMigrationRequired = false
@@ -248,6 +253,7 @@ final class AppController: ObservableObject {
             setPersistentAlert("新配对码写入钥匙串失败（OSStatus \(status)），原配对码与吊销名单保持未变", category: .keychain)
             return
         }
+        pairingCodeKnown = true
         draftPairingCode = code
         settings.link.pairingCode = code
         if settings.link.legacyIdentityMigrationRequired && settings.legacyMigrationReason == .legacyRevokedPeers {
@@ -270,6 +276,7 @@ final class AppController: ObservableObject {
             setPersistentAlert("新配对码写入钥匙串失败（OSStatus \(status)），迁移锁定保持开启", category: .keychain)
             return
         }
+        pairingCodeKnown = true
         draftPairingCode = code
         settings.link.pairingCode = code
         settings.link.revokedPeerIDs = settings.link.revokedPeerIDs.filter { PairingCrypto.isCryptographicPeerID($0) }
@@ -277,11 +284,25 @@ final class AppController: ObservableObject {
         settings.link.trustedPeerIDs = Set(settings.trustedPeers.keys).subtracting(settings.link.revokedPeerIDs)
         settings.link.legacyIdentityMigrationRequired = false
         settings.legacyMigrationReason = nil
+        reEvaluateLegacyMigrationLockIfNeeded()
         _ = settings.save(persistPairingCodeToKeychain: false)
         linkManager.updateConfig(settings.link)
         copyPairingCodeToClipboard()
         dismissPersistentAlert(matching: .keychain)
         showToast("已完成升级迁移并轮换新配对码")
+    }
+
+    /// R05: Explicit migration option for users who enabled strict allowlist in v0.1.4 and want seamless v0.1.7 re-pairing.
+    func completeStrictAllowlistMigrationBySwitchingToDefault() {
+        settings.link.requireTrustedPeersOnly = false
+        settings.trustedPeers = settings.trustedPeers.filter { PairingCrypto.isCryptographicPeerID($0.key) }
+        settings.link.trustedPeerIDs = Set(settings.trustedPeers.keys).subtracting(settings.link.revokedPeerIDs)
+        settings.link.legacyIdentityMigrationRequired = false
+        settings.legacyMigrationReason = nil
+        reEvaluateLegacyMigrationLockIfNeeded()
+        _ = settings.save(persistPairingCodeToKeychain: false)
+        linkManager.updateConfig(settings.link)
+        showToast("已切换为默认配对模式并解除迁移锁定")
     }
 
     /// N01: Explicit user confirmation to dismiss legacy non-fingerprint migration lock without rotating pairing code.
@@ -298,10 +319,14 @@ final class AppController: ObservableObject {
         reEvaluateLegacyMigrationLockIfNeeded()
         _ = settings.save(persistPairingCodeToKeychain: false)
         linkManager.updateConfig(settings.link)
-        showToast("已解除旧版迁移锁定")
+        if settings.link.requireTrustedPeersOnly && settings.trustedPeers.isEmpty {
+            showToast("已清空旧白名单；因仍开启严格白名单，需关闭该开关完成新设备配对")
+        } else {
+            showToast("已解除旧版迁移锁定")
+        }
     }
 
-    /// F10: Allows recovering from a locked Keychain at startup without restarting the app.
+    /// F10 fix: Recovers from locked Keychain without restart — syncs ClipboardEngine + LoopGuard peerID AND re-reads pairing code!
     func retryLoadDeviceIdentity() {
         switch KeychainHelper.loadOrCreateDeviceSigningKey() {
         case .loaded(let key):
@@ -316,13 +341,33 @@ final class AppController: ObservableObject {
                 identityPublicKey: pub
             )
             self.localIdentity = identity
+            // F10 fix: keep ClipboardEngine & LoopGuard peerID synchronized with recovered Ed25519 identity!
+            clipboardEngine.updateLocalPeerID(cryptoPeerID)
             if settings.localPeerID != cryptoPeerID {
                 settings.localPeerID = cryptoPeerID
                 _ = settings.save(persistPairingCodeToKeychain: false)
             }
-            dismissPersistentAlert(matching: .keychain)
+            // Also re-read pairingCode if startup Keychain read failed
+            var pairingReady = PairingCrypto.isValidPairingCode(settings.link.pairingCode) && pairingCodeKnown
+            if !pairingReady {
+                switch KeychainHelper.loadPairingCode() {
+                case .found(let code) where PairingCrypto.isValidPairingCode(code):
+                    settings.link.pairingCode = code
+                    draftPairingCode = code
+                    pairingCodeKnown = true
+                    pairingReady = true
+                case .notFound, .found:
+                    setPersistentAlert("已读取设备身份密钥，但钥匙串中暂无有效配对码，请在下方输入并保存配对码", category: .keychain)
+                case .failed(let status):
+                    setPersistentAlert("已读取设备身份密钥，但配对码读取仍失败（OSStatus \(status)），请解锁钥匙串或重新输入配对码", category: .keychain)
+                }
+            }
             linkManager.unlockWithDeviceIdentity(identity: identity, signingKey: key)
-            showToast("已读取设备身份密钥并恢复网络服务")
+            linkManager.updateConfig(settings.link)
+            if pairingReady {
+                dismissPersistentAlert(matching: .keychain)
+                showToast("已恢复设备身份与跨机同步网络服务")
+            }
         case .failed(let reason):
             setPersistentAlert(reason, category: .keychain)
         }
@@ -344,13 +389,17 @@ final class AppController: ObservableObject {
         showToast("已按设备加密指纹撤销「\(name)」授权（若担心配对码泄露建议同时轮换配对码）")
     }
 
-    /// S1-12 + F03 fix: atomically persists revocation list & disconnects FIRST; rotates pairingCode ONLY if Keychain save succeeds!
+    /// S1-12 + F03 + N08 fix: atomically persists revocation list (including live `activeConnectionSummary` peer not yet delivered to MainActor!) & disconnects FIRST;
+    /// rotates pairingCode ONLY if Keychain save succeeds!
     func forgetTrustedPeers() {
         for peerID in settings.trustedPeers.keys {
             settings.link.revokedPeerIDs.insert(peerID)
         }
         if case .connected(let currentPeerID, _, _, _, _) = connectionState {
             settings.link.revokedPeerIDs.insert(currentPeerID)
+        }
+        if let livePeerID = linkManager.activeConnectionSummary?.peerID {
+            settings.link.revokedPeerIDs.insert(livePeerID)
         }
         settings.trustedPeers.removeAll()
         settings.link.trustedPeerIDs.removeAll()
@@ -361,6 +410,7 @@ final class AppController: ObservableObject {
         let newCode = AppSettings.generatePairingCode()
         let status = KeychainHelper.savePairingCode(newCode)
         if status == errSecSuccess {
+            pairingCodeKnown = true
             settings.link.pairingCode = newCode
             draftPairingCode = newCode
             // Rotating code resolves any legacy non-`pk-` migration lock cleanly while keeping cryptographic revocations
@@ -681,6 +731,7 @@ final class AppController: ObservableObject {
                 offer: outbound.offer,
                 source: outbound.source,
                 expectedPeerID: outbound.targetPeerID,
+                capturedConcealedEpoch: outbound.capturedConcealedEpoch,
                 onResult: onResult
             )
         }

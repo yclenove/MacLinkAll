@@ -252,8 +252,35 @@ private func parseServerBenchArgs(_ portStr: String) -> UInt16? {
 
 private func parseClientBenchArgs(portStr: String, sizeStr: String) -> (port: UInt16, sizeMB: Int)? {
     guard let p = UInt16(portStr), p >= 1, p < UInt16.max else { return nil }
-    guard let s = Int(sizeStr), s > 0, s <= 16_384 else { return nil }
+    // H04 fix: Align max benchmark payload size directly with actual default archive limit (2048 MiB)!
+    let maxMB = Int(MacLinkConstants.defaultMaxArchivePayloadBytes / (1024 * 1024))
+    guard let s = Int(sizeStr), s > 0, s <= maxMB else { return nil }
     return (p, s)
+}
+
+private func makeSyntheticJPEG(width: Int = 64, height: Int = 48) throws -> Data {
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    var pixels = [UInt8](repeating: 180, count: width * height * 4)
+    let img: CGImage? = pixels.withUnsafeMutableBytes { buf in
+        guard let ctx = CGContext(
+            data: buf.baseAddress,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        return ctx.makeImage()
+    }
+    guard let img else { throw TestFailure(message: "Failed to make CGImage for JPEG") }
+    let out = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil) else {
+        throw TestFailure(message: "Failed to create JPEG destination")
+    }
+    CGImageDestinationAddImage(dest, img, nil)
+    guard CGImageDestinationFinalize(dest) else { throw TestFailure(message: "Failed to finalize JPEG") }
+    return out as Data
 }
 
 private func waitListenerReady(_ listener: NWListener, timeout: TimeInterval = 3.0) throws {
@@ -442,7 +469,7 @@ struct MacLinkSelftestMain {
         } else if args.count >= 6 && args[1] == "--stream-bench-client" {
             let host = args[2]
             guard let parsed = parseClientBenchArgs(portStr: args[3], sizeStr: args[5]) else {
-                print("STREAM_CLIENT_ERR invalid_args (port must be 1..65534, sizeMB must be 1..16384)")
+                print("STREAM_CLIENT_ERR invalid_args (port must be 1..65534, sizeMB must be 1..2048)")
                 Foundation.exit(2)
             }
             let pairing = args[4]
@@ -1086,21 +1113,65 @@ struct MacLinkSelftestMain {
             try check(cCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Handshake failed")
             try check(sCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Server confirm failed")
 
-            // 10a: Receiver keeps concealed enabled; verify SENDER ITSELF clears active/queued slots immediately!
-            let largeSecret = Data(repeating: 0x4C, count: 16 * 1024 * 1024)
-            let smallSecret = Data(repeating: 0x53, count: 128 * 1024)
-            let lOffer = ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .image, sha256: PairingCrypto.sha256Hex(largeSecret), totalBytes: UInt64(largeSecret.count), chunkCount: 32, isConcealed: true, mimeHint: "image/png", summary: "secret-large")
-            let sOffer = ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .image, sha256: PairingCrypto.sha256Hex(smallSecret), totalBytes: UInt64(smallSecret.count), chunkCount: 1, isConcealed: true, mimeHint: "image/png", summary: "secret-small")
-            let rejectedCount = LockedBox(0)
+            // 10a: Receiver keeps concealed enabled; verify SENDER ITSELF populates active + queued slots, THEN clears them cleanly!
+            let largeSecret = Data(repeating: 0x4C, count: 48 * 1024 * 1024)
+            let queuedSecret = Data(repeating: 0x51, count: 32 * 1024 * 1024)
+            let lOffer = ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .image, sha256: PairingCrypto.sha256Hex(largeSecret), totalBytes: UInt64(largeSecret.count), chunkCount: 96, isConcealed: true, mimeHint: "image/png", summary: "secret-large-1")
+            let qOffer = ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .image, sha256: PairingCrypto.sha256Hex(queuedSecret), totalBytes: UInt64(queuedSecret.count), chunkCount: 64, isConcealed: true, mimeHint: "image/png", summary: "secret-large-2")
+            let orderBox1 = LockedBox<[String]>([])
+            let orderBox2 = LockedBox<[String]>([])
+            let l1AcceptedSem = DispatchSemaphore(value: 0)
+            let l2AcceptedSem = DispatchSemaphore(value: 0)
+            let l1RejectedSem = DispatchSemaphore(value: 0)
+            let l2RejectedSem = DispatchSemaphore(value: 0)
             client.sendClipboard(offer: lOffer, source: .inline(largeSecret), expectedPeerID: srvID.peerID) { res in
-                if case .rejected = res { rejectedCount.mutate { $0 += 1 } }
+                switch res {
+                case .acceptedForSend:
+                    orderBox1.mutate { $0.append("A") }
+                    l1AcceptedSem.signal()
+                case .rejected:
+                    orderBox1.mutate { $0.append("R") }
+                    l1RejectedSem.signal()
+                case .sentToWire:
+                    orderBox1.mutate { $0.append("W") }
+                }
             }
-            client.sendClipboard(offer: sOffer, source: .inline(smallSecret), expectedPeerID: srvID.peerID) { res in
-                if case .rejected = res { rejectedCount.mutate { $0 += 1 } }
+            client.sendClipboard(offer: qOffer, source: .inline(queuedSecret), expectedPeerID: srvID.peerID) { res in
+                switch res {
+                case .acceptedForSend:
+                    orderBox2.mutate { $0.append("A") }
+                    l2AcceptedSem.signal()
+                case .rejected:
+                    orderBox2.mutate { $0.append("R") }
+                    l2RejectedSem.signal()
+                case .sentToWire:
+                    orderBox2.mutate { $0.append("W") }
+                }
             }
+            try check(l1AcceptedSem.wait(timeout: .now() + 2.0) == .success && l2AcceptedSem.wait(timeout: .now() + 2.0) == .success, "Concealed transfers must be accepted before cancel check (N05/#10)")
+            let beforeLocalCancel = client.transferCountersSnapshot
+            try check(beforeLocalCancel.activeOutbound >= 1 && beforeLocalCancel.queuedOutbound >= 1, "Sender must occupy active + queued slots BEFORE cancel (N05/#10), got \(beforeLocalCancel)")
             client.cancelConcealedClipboardTransfers()
+            try check(l1RejectedSem.wait(timeout: .now() + 2.0) == .success && l2RejectedSem.wait(timeout: .now() + 2.0) == .success, "Both concealed transfers must emit .rejected after cancel (F21/#10)")
             let afterLocalCancel = client.transferCountersSnapshot
             try check(afterLocalCancel.activeOutbound == 0 && afterLocalCancel.queuedOutbound == 0 && afterLocalCancel.deferredOutbound == 0, "Sender slots must be empty after concealed cancel (N05/#10), got \(afterLocalCancel)")
+            try check(orderBox1.value == ["A", "R"] && orderBox2.value == ["A", "R"], "Callback order must be exact [A, R] when accepted then cancelled (F21), got \(orderBox1.value) / \(orderBox2.value)")
+            // Also verify pre-enqueue concealed rejection when policy is off emits exact ["R"] (never "A" after "R")!
+            client.setConcealedSyncEnabled(false)
+            let preRejectSecret = Data(repeating: 0x53, count: 64 * 1024)
+            let preRejectOffer = ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .image, sha256: PairingCrypto.sha256Hex(preRejectSecret), totalBytes: UInt64(preRejectSecret.count), chunkCount: 1, isConcealed: true, mimeHint: "image/png", summary: "secret-pre-reject")
+            let preRejectBox = LockedBox<[String]>([])
+            let preRejectSem = DispatchSemaphore(value: 0)
+            client.sendClipboard(offer: preRejectOffer, source: .inline(preRejectSecret), expectedPeerID: srvID.peerID) { res in
+                switch res {
+                case .acceptedForSend: preRejectBox.mutate { $0.append("A") }
+                case .rejected:
+                    preRejectBox.mutate { $0.append("R") }
+                    preRejectSem.signal()
+                case .sentToWire: preRejectBox.mutate { $0.append("W") }
+                }
+            }
+            try check(preRejectSem.wait(timeout: .now() + 2.0) == .success && preRejectBox.value == ["R"], "Pre-enqueue concealed rejection must emit exact [R] (F21), got \(preRejectBox.value)")
             try check(sCol.clipSem.wait(timeout: .now() + 0.7) == .timedOut, "Sender dual-lane concealed cancel must deliver ZERO concealed clips")
 
             // 10b (F04): Receiver disables concealed -> sends remote `.transferCancel` -> assert sender slot drops to 0!
@@ -1350,21 +1421,24 @@ struct MacLinkSelftestMain {
             defer { try? fm.removeItem(at: tmp) }
             try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
 
-            // 16a (F12): Live PID dir NOT deleted; dead PID dir reclaimed; legacy flat files (>2h old) NOT age-deleted!
+            // 16a (F12): Live PID dir NOT deleted; dead PID dir reclaimed; regular file named pid-* & legacy flat files NOT deleted!
             let fakeBase = tmp.appendingPathComponent("IncomingReady", isDirectory: true)
             let parentPID = Darwin.getppid()
             let liveDir = fakeBase.appendingPathComponent("pid-\(parentPID)", isDirectory: true)
             let deadDir = fakeBase.appendingPathComponent("pid-999998", isDirectory: true)
+            let nonDirPIDFile = fakeBase.appendingPathComponent("pid-999997")
             let legacyFlat = fakeBase.appendingPathComponent("ready-legacy.mlar")
             try fm.createDirectory(at: liveDir, withIntermediateDirectories: true)
             try fm.createDirectory(at: deadDir, withIntermediateDirectories: true)
             try Data("live".utf8).write(to: liveDir.appendingPathComponent("ready-live.mlar"))
             try Data("dead".utf8).write(to: deadDir.appendingPathComponent("ready-dead.mlar"))
+            try Data("not-a-dir".utf8).write(to: nonDirPIDFile)
             try Data("legacy".utf8).write(to: legacyFlat)
             try fm.setAttributes([.modificationDate: Date().addingTimeInterval(-7200)], ofItemAtPath: legacyFlat.path)
 
             LinkManager.sweepDeadProcessTempDirectories(in: fakeBase)
             try check(fm.fileExists(atPath: liveDir.appendingPathComponent("ready-live.mlar").path), "Live process temp dir MUST NOT be deleted (F12)")
+            try check(fm.fileExists(atPath: nonDirPIDFile.path), "Regular file matching pid-* MUST NOT be deleted (F12)")
             try check(fm.fileExists(atPath: legacyFlat.path), "Legacy flat file MUST NOT be age-deleted without process ownership proof (F12)")
             if Darwin.kill(999998, 0) != 0 && errno == ESRCH {
                 try check(!fm.fileExists(atPath: deadDir.path), "Dead process temp dir MUST be reclaimed (F12)")
@@ -1388,12 +1462,15 @@ struct MacLinkSelftestMain {
             let sCol = SyncCollector(); let cCol = SyncCollector()
             let leaseHeldDuringImageWork = LockedBox(false)
             let imageCommitDone = LockedBox(false)
+            let pasteboardAlreadyWroteAtRelease = LockedBox(false)
+            var pumpedOK = false
 
             let tiffImg = try makeSyntheticTIFF(width: 900, height: 600, noisy: false)
             guard let pngImg = ImageTranscoder.transcodeToPNG(tiffImg) else { throw TestFailure(message: "PNG generation failed") }
 
             MainActor.assumeIsolated {
                 let pb = NSPasteboard.withUniqueName()
+                let pbNameRaw = pb.name.rawValue
                 let engine = ClipboardEngine(localPeerID: srvID.peerID, settings: ClipboardSettings(), pasteboard: pb, concealedPolicy: server.concealedPolicy)
                 sCol.onClipReceived = { transfer in
                     let memLease = transfer.memoryLease
@@ -1404,8 +1481,20 @@ struct MacLinkSelftestMain {
                             payload: transfer.payload,
                             capturedConcealedEpoch: transfer.capturedConcealedEpoch,
                             onPayloadConsumed: {
-                                memLease?.release()
-                                imageCommitDone.value = true
+                                let verifyAndRelease: @MainActor () -> Void = {
+                                    // Verify `pb.writeObjects` already completed BEFORE lease release!
+                                    let livePB = NSPasteboard(name: NSPasteboard.Name(pbNameRaw))
+                                    if livePB.data(forType: .png) != nil || livePB.data(forType: .tiff) != nil {
+                                        pasteboardAlreadyWroteAtRelease.value = true
+                                    }
+                                    memLease?.release()
+                                    imageCommitDone.value = true
+                                }
+                                if Thread.isMainThread {
+                                    MainActor.assumeIsolated(verifyAndRelease)
+                                } else {
+                                    Task { @MainActor in verifyAndRelease() }
+                                }
                             }
                         )
                         // Immediately after applyRemoteTransfer returns, image async work is still in flight -> lease MUST still be held!
@@ -1423,9 +1512,11 @@ struct MacLinkSelftestMain {
 
                 let offer = ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .image, sha256: PairingCrypto.sha256Hex(pngImg), totalBytes: UInt64(pngImg.count), chunkCount: UInt32((pngImg.count + MacLinkConstants.defaultChunkSize - 1) / MacLinkConstants.defaultChunkSize), isConcealed: false, mimeHint: "image/png", summary: "real-image-lease")
                 client.sendClipboard(offer: offer, source: .inline(pngImg), expectedPeerID: srvID.peerID)
-                _ = pumpMainRunLoop(until: { imageCommitDone.value && !engine.history.isEmpty }, timeout: 8.0)
+                pumpedOK = pumpMainRunLoop(until: { imageCommitDone.value && !engine.history.isEmpty }, timeout: 8.0)
             }
+            try check(pumpedOK, "Image async commit timed out (F06)")
             try check(leaseHeldDuringImageWork.value, "Real ClipboardEngine PNG image path must retain memory lease until commit completes (F06)")
+            try check(pasteboardAlreadyWroteAtRelease.value, "Pasteboard MUST already contain image data when lease releases (F06/N05)")
             try check(imageCommitDone.value && server.activeDeliveredInboundMemoryBytes == 0, "Memory lease must release cleanly to 0 after image pasteboard commit (F06)")
         }
 
@@ -1464,6 +1555,11 @@ struct MacLinkSelftestMain {
             client.sendFileDrop(offer: offer, source: .file(url: archURL, byteCount: art.archiveByteCount, cleanupAfterSend: true), expectedPeerID: srvID.peerID, onQueued: { _ in qSem.signal() })
             _ = qSem.wait(timeout: .now() + 2.0)
 
+            // Wait until server has actually accepted `fileDropOffer` and is actively receiving chunks (N05/#17)!
+            let waitDeadline = Date().addingTimeInterval(2.0)
+            while Date() < waitDeadline && server.transferCountersSnapshot.activeInbound == 0 && sCol.drops.isEmpty {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
             // Mutate trustedPeerIDs mid-stream!
             srvCfg.trustedPeerIDs.insert(cliID.peerID)
             server.updateConfig(srvCfg)
@@ -1484,10 +1580,12 @@ struct MacLinkSelftestMain {
             let ((cliID, cliKey), (goodID, goodKey)) = makeSortedCryptoPair(lowName: "FailoverCli", highName: "GoodSrv")
 
             let badHits = LockedBox(0)
+            let badHitAt = LockedBox<Date?>(nil)
             let badListener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: badPort)!)
             let badQueue = DispatchQueue(label: "test.bad.eof")
             badListener.newConnectionHandler = { conn in
                 badHits.mutate { $0 += 1 }
+                badHitAt.value = badHitAt.value ?? Date()
                 conn.start(queue: badQueue)
                 badQueue.asyncAfter(deadline: .now() + 0.05) { conn.cancel() }
             }
@@ -1500,21 +1598,19 @@ struct MacLinkSelftestMain {
             let wireOrder = LockedBox<[String]>([])
             let allDoneSem = DispatchSemaphore(value: 0)
             let largeChunkCountBox = LockedBox(0)
-            let smallOfferCountBox = LockedBox(0)
+            let smallChunkCountBox = LockedBox(0)
             let largeTransferID = UUID()
             let goodSessions = LockedBox<[RawV3TestPeerSession]>([])
             let clientConnectedOnce = DispatchSemaphore(value: 0)
+            let goodConfirmAt = LockedBox<Date?>(nil)
 
             goodListener.newConnectionHandler = { conn in
                 let peerSess = RawV3TestPeerSession(conn: conn, queue: goodQueue, serverIdentity: goodID, serverKey: goodKey, pairingCode: code) { sess, frame in
                     if frame.type == .handshakeConfirm {
+                        goodConfirmAt.value = goodConfirmAt.value ?? Date()
                         clientConnectedOnce.signal()
                     } else if frame.type == .ping {
                         sess.sendEncrypted(type: .pong, payload: frame.payload)
-                    } else if frame.type == .clipOffer {
-                        if let off = try? JSONDecoder().decode(ClipOfferPayload.self, from: frame.payload), off.kind == .text {
-                            smallOfferCountBox.mutate { $0 += 1 }
-                        }
                     } else if frame.type == .clipChunk {
                         if let (tid, _, _) = try? FrameCodec.decodeChunkPayload(frame.payload) {
                             if tid == largeTransferID {
@@ -1522,14 +1618,13 @@ struct MacLinkSelftestMain {
                                 largeChunkCountBox.mutate { $0 += 1 }
                             } else {
                                 wireOrder.mutate { $0.append("S") }
-                            }
-                            if largeChunkCountBox.value >= 16 && smallOfferCountBox.value >= 8 {
-                                // wait for commits below
+                                smallChunkCountBox.mutate { $0 += 1 }
                             }
                         }
                     } else if frame.type == .clipCommit {
-                        let doneNow = wireOrder.value.filter { $0 == "L" }.count == 16 && wireOrder.value.filter { $0 == "S" }.count == 8
-                        if doneNow { allDoneSem.signal() }
+                        if largeChunkCountBox.value == 16 && smallChunkCountBox.value == 9 {
+                            allDoneSem.signal()
+                        }
                     }
                 }
                 goodSessions.mutate { $0.append(peerSess) }
@@ -1544,13 +1639,17 @@ struct MacLinkSelftestMain {
             client.delegate = cCol
             client.start()
             defer { client.stop() }
-            Thread.sleep(forTimeInterval: 0.2)
+            Thread.sleep(forTimeInterval: 0.25)
 
-            // Open an unrelated silent inbound TCP connection to client so `pendingByID` is NON-EMPTY during failover!
+            // Open an unrelated silent inbound TCP connection to client and CONFIRM `pendingInboundCountForTesting >= 1`!
             let silentInbound = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: clientPort)!, using: .tcp)
             silentInbound.start(queue: badQueue)
             defer { silentInbound.cancel() }
-            Thread.sleep(forTimeInterval: 0.1)
+            let inboundDeadline = Date().addingTimeInterval(2.0)
+            while Date() < inboundDeadline && client.pendingInboundCountForTesting == 0 {
+                Thread.sleep(forTimeInterval: 0.02)
+            }
+            try check(client.pendingInboundCountForTesting >= 1, "Unrelated silent inbound must be pending before failover test (N05/#18)")
 
             // Register BOTH endpoints atomically: "bonjour-1-bad" strictly sorts BEFORE "bonjour-2-good"!
             client.registerDiscoveredEndpointsForTesting([
@@ -1561,17 +1660,21 @@ struct MacLinkSelftestMain {
             try check(cCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Client must fail over past EOF candidate even with pending inbound (F13)")
             try check(clientConnectedOnce.wait(timeout: .now() + 2.0) == .success, "Good v3 server must receive handshakeConfirm")
             try check(badHits.value >= 1, "Atomic registration must dial bad candidate FIRST before failover (N05/#18)")
+            if let bt = badHitAt.value, let gt = goodConfirmAt.value {
+                try check(bt <= gt, "Bad candidate dial must precede good failover confirmation (N05/#18)")
+            }
             try check(cCol.lastConnectedPeerID == goodID.peerID, "Expected failover to \(goodID.peerID), got \(cCol.lastConnectedPeerID)")
 
-            // 18b (F09): Send 8 MiB (16 chunks) large image + 8 small texts and verify strict <= 3 consecutive S while L remains!
+            // 18b (F09 + N05): Stream 8 MiB (16 chunks) large image + 3 MULTI-CHUNK small clips (1.5 MiB = 3 chunks each, 9 small chunks total)!
             let bigData = Data(repeating: 0x5A, count: 8 * 1024 * 1024)
             let bigOffer = ClipOfferPayload(transferID: largeTransferID, originPeerID: cliID.peerID, kind: .image, sha256: PairingCrypto.sha256Hex(bigData), totalBytes: UInt64(bigData.count), chunkCount: 16, isConcealed: false, mimeHint: "image/png", summary: "fair-large")
             client.sendClipboard(offer: bigOffer, source: .inline(bigData), expectedPeerID: goodID.peerID)
-            for i in 0..<8 {
-                let small = Data("small-interleave-\(i)".utf8)
-                client.sendClipboard(offer: ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .text, sha256: PairingCrypto.sha256Hex(small), totalBytes: UInt64(small.count), chunkCount: 1, isConcealed: false, mimeHint: "text/plain", summary: "s\(i)"), source: .inline(small), expectedPeerID: goodID.peerID)
+            let smallMulti = Data(repeating: 0x3C, count: 1536 * 1024) // 3 chunks, <= 2 MiB so stays in small lane!
+            let smallMultiSHA = PairingCrypto.sha256Hex(smallMulti)
+            for i in 0..<3 {
+                client.sendClipboard(offer: ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .image, sha256: smallMultiSHA, totalBytes: UInt64(smallMulti.count), chunkCount: 3, isConcealed: false, mimeHint: "image/png", summary: "sm\(i)"), source: .inline(smallMulti), expectedPeerID: goodID.peerID)
             }
-            try check(allDoneSem.wait(timeout: .now() + 8.0) == .success, "All 16 large + 8 small chunks must complete")
+            try check(allDoneSem.wait(timeout: .now() + 8.0) == .success, "All 16 large + 9 multi-chunk small slices must complete")
             let order = wireOrder.value
             var maxConsecutiveSWhileLRemains = 0
             var curS = 0
@@ -1752,22 +1855,33 @@ struct MacLinkSelftestMain {
             try check(deferredTextBox.value == "survives-old-link-eof", "Deferred payload mismatch")
             try check(cli.transferCountersSnapshot.deferredOutbound == 0, "Deferred queue must be empty after promotion")
 
-            // Gap B: Start a second probe P2 with wrong upgradeID while P is active -> reject drops P2 and drains deferred cleanly!
+            // Gap B (N05/#20): Test VALID `upgradeID` from stale probe P2 arriving AFTER another probe P3 already replaced P!
             let portP2: UInt16 = 43984
+            let portP3: UInt16 = 43985
             let listenerP2 = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: portP2)!)
+            let listenerP3 = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: portP3)!)
             let sessP2 = LockedBox<RawV3TestPeerSession?>(nil)
+            let sessP3 = LockedBox<RawV3TestPeerSession?>(nil)
             let gotP2Sem = DispatchSemaphore(value: 0)
+            let gotP3Sem = DispatchSemaphore(value: 0)
             listenerP2.newConnectionHandler = { conn in
                 let s = RawV3TestPeerSession(conn: conn, queue: q, serverIdentity: srvID, serverKey: srvKey, pairingCode: code, holdUpgradeConfirm: true) { _, frame in
                     if frame.type == .handshakeConfirm { gotP2Sem.signal() }
                 }
                 sessP2.value = s; s.start()
             }
-            listenerP2.start(queue: q)
-            try waitListenerReady(listenerP2)
-            defer { listenerP2.cancel(); sessP2.value?.close() }
+            listenerP3.newConnectionHandler = { conn in
+                let s = RawV3TestPeerSession(conn: conn, queue: q, serverIdentity: srvID, serverKey: srvKey, pairingCode: code, holdUpgradeConfirm: true) { sess, frame in
+                    if frame.type == .handshakeConfirm { gotP3Sem.signal() }
+                    else if frame.type == .ping { sess.sendEncrypted(type: .pong, payload: frame.payload) }
+                }
+                sessP3.value = s; s.start()
+            }
+            listenerP2.start(queue: q); listenerP3.start(queue: q)
+            try waitListenerReady(listenerP2); try waitListenerReady(listenerP3)
+            defer { listenerP2.cancel(); listenerP3.cancel(); sessP2.value?.close(); sessP3.value?.close() }
 
-            guard cli.startUpgradeProbeForTesting(targetPeerID: srvID.peerID, host: "127.0.0.1", port: portP2) != nil else {
+            guard let txID2 = cli.startUpgradeProbeForTesting(targetPeerID: srvID.peerID, host: "127.0.0.1", port: portP2) else {
                 throw TestFailure(message: "Failed to start probe P2")
             }
             try check(gotP2Sem.wait(timeout: .now() + 3.0) == .success, "Probe P2 confirm missing")
@@ -1775,11 +1889,21 @@ struct MacLinkSelftestMain {
             let gapBOffer = ClipOfferPayload(transferID: UUID(), originPeerID: cliID.peerID, kind: .text, sha256: PairingCrypto.sha256Hex(Data("gap-b".utf8)), totalBytes: 5, chunkCount: 1, isConcealed: false, mimeHint: "text/plain", summary: "gap-b")
             cli.sendClipboard(offer: gapBOffer, source: .inline(Data("gap-b".utf8)), expectedPeerID: srvID.peerID)
             Thread.sleep(forTimeInterval: 0.1)
-            // Send mismatched upgradeID -> probe P2 rejects & drains Gap B transfer onto healthy P!
-            sessP2.value?.sendUpgradeConfirm(upgradeID: UUID())
+
+            // Promote P3 first so `activePeer` changes from P -> P3 while P2 is still awaiting confirm!
+            guard let txID3 = cli.startUpgradeProbeForTesting(targetPeerID: srvID.peerID, host: "127.0.0.1", port: portP3) else {
+                throw TestFailure(message: "Failed to start probe P3")
+            }
+            try check(gotP3Sem.wait(timeout: .now() + 3.0) == .success, "Probe P3 confirm missing")
+            sessP3.value?.sendUpgradeConfirm(upgradeID: txID3)
+            Thread.sleep(forTimeInterval: 0.2)
+
+            // Now deliver P2's VALID `txID2` -> hits `existing.id != expectedExistingID` arbitration rejection directly!
+            sessP2.value?.sendUpgradeConfirm(upgradeID: txID2)
             Thread.sleep(forTimeInterval: 0.3)
-            try check(cli.transferCountersSnapshot.deferredOutbound == 0, "Stale/mismatched probe rejection MUST drain deferred queue (F07 Gap B)")
-            try check(cli.activeConnectionSummary?.peerID == srvID.peerID, "Healthy active connection must stay alive after stale probe reject (F07 Gap B)")
+            try check(cli.transferCountersSnapshot.deferredOutbound == 0, "Stale valid-txID probe rejection MUST drain deferred queue (F07 Gap B)")
+            try check(cli.activeConnectionSummary?.peerID == srvID.peerID, "Newer active connection P3 must stay alive after stale probe reject (F07 Gap B)")
+            try check(sessP3.value?.isClosedFlag == false, "P3 socket must NOT be closed by stale P2 confirm (F07 Gap B)")
         }
 
         // 21. N01 + N08: Legacy non-`pk-` authorization migration gate & zero-friction default upgrade!
@@ -1880,7 +2004,60 @@ struct MacLinkSelftestMain {
                 engine.replayHistoryItem(item)
                 try check(pumpMainRunLoop(until: { notices.value.contains { $0.contains("失败") && $0.contains("队列已满") } }, timeout: 1.0), "Replay rejection must display honest failure notice (F21)")
                 try check(!notices.value.contains { $0.contains("已重新复制并同步到对端") }, "Must NEVER claim synced on failure (F21)")
+
+                // H03: Offline concealed copy MUST NOT prematurely claim "已加密同步密码"!
+                notices.value = []
+                currentPeer.value = nil
+                pb.clearContents()
+                let secItem = NSPasteboardItem()
+                secItem.setString("Offline-Secret-999", forType: .string)
+                secItem.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+                pb.writeObjects([secItem])
+                engine.triggerPollTickForTesting()
+                try check(pumpMainRunLoop(until: { !notices.value.isEmpty }, timeout: 0.6), "Offline concealed copy notice missing")
+                try check(!notices.value.contains { $0.contains("已加密同步密码") || $0.contains("已加密发送密码") }, "Offline concealed copy MUST NOT claim synced (H03), got \(notices.value)")
+
+                // R03: JPEG image with dual-write & TIFF transcode disabled MUST NOT wipe existing pasteboard!
+                let jpegData = try makeSyntheticJPEG(width: 48, height: 32)
+                engine.settings.wechatDualWriteEnabled = false
+                engine.settings.transcodeLargeTiffToPNG = false
+                pb.clearContents(); pb.setString("keep-me-safe", forType: .string)
+                let jpegOffer = ClipOfferPayload(transferID: UUID(), originPeerID: "mac-B", kind: .image, sha256: PairingCrypto.sha256Hex(jpegData), totalBytes: UInt64(jpegData.count), chunkCount: 1, isConcealed: false, mimeHint: "image/jpeg", summary: "jpeg-test")
+                let jpegDone = LockedBox(false)
+                engine.applyRemoteTransfer(offer: jpegOffer, hlc: HLCStamp(timestampMs: 9999999, counter: 8), payload: .inline(jpegData)) {
+                    jpegDone.value = true
+                }
+                try check(pumpMainRunLoop(until: { jpegDone.value }, timeout: 3.0), "JPEG commit timed out")
+                try check(pb.data(forType: .png) != nil || pb.string(forType: .string) == "keep-me-safe", "JPEG replay must never wipe pasteboard leaving empty contents (R03)")
             }
+
+            // H02: Outbound LinkManager.sendClipboard rejects stale capturedConcealedEpoch after OFF->ON toggle!
+            let h02Port: UInt16 = 43990
+            let (hSrvID, hSrvKey) = makeCryptoIdentity(name: "H02Srv")
+            let (hCliID, hCliKey) = makeCryptoIdentity(name: "H02Cli")
+            let sharedEpoch = ConcealedPolicyState(enabled: true)
+            let hSrv = LinkManager(localIdentity: hSrvID, config: LinkConfig(listenPort: h02Port, pairingCode: "H02-CODE"), deviceSigningKey: hSrvKey, enableBonjour: false)
+            let hCli = LinkManager(localIdentity: hCliID, config: LinkConfig(listenPort: h02Port + 1, pairingCode: "H02-CODE", manualPeerHost: "127.0.0.1", manualPeerPort: h02Port), deviceSigningKey: hCliKey, concealedPolicy: sharedEpoch, enableBonjour: false)
+            let hsCol = SyncCollector(); let hcCol = SyncCollector()
+            hSrv.delegate = hsCol; hCli.delegate = hcCol
+            hSrv.start(); Thread.sleep(forTimeInterval: 0.2); hCli.start()
+            defer { hCli.stop(); hSrv.stop() }
+            try check(hcCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "H02 handshake failed")
+            let staleOutEpoch = sharedEpoch.captureIfAllowed()!
+            sharedEpoch.setEnabled(false)
+            sharedEpoch.setEnabled(true)
+            let outSecret = Data("stale-outbound-secret".utf8)
+            let outRejSem = DispatchSemaphore(value: 0)
+            hCli.sendClipboard(
+                offer: ClipOfferPayload(transferID: UUID(), originPeerID: hCliID.peerID, kind: .text, sha256: PairingCrypto.sha256Hex(outSecret), totalBytes: UInt64(outSecret.count), chunkCount: 1, isConcealed: true, mimeHint: "text/plain", summary: "h02"),
+                source: .inline(outSecret),
+                expectedPeerID: hSrvID.peerID,
+                capturedConcealedEpoch: staleOutEpoch
+            ) { res in
+                if case .rejected = res { outRejSem.signal() }
+            }
+            try check(outRejSem.wait(timeout: .now() + 2.0) == .success, "Stale outbound concealed epoch must be rejected (H02)")
+            try check(hsCol.clipSem.wait(timeout: .now() + 0.5) == .timedOut, "Stale outbound concealed secret must NOT reach peer (H02)")
         }
 
         // 23. N07 + F16 + N10: Negative FileDropAck aborts outbound, oversized ACK dropped, bench CLI bounds check
@@ -1903,11 +2080,12 @@ struct MacLinkSelftestMain {
                         sess.sendEncrypted(type: .pong, payload: frame.payload)
                     } else if frame.type == .fileDropOffer {
                         if let off = try? JSONDecoder().decode(FileDropOfferPayload.self, from: frame.payload) {
-                            // First send an oversized invalid ACK (F16) -> must be ignored!
-                            let badAck = FileDropAckPayload(transferID: off.transferID, succeeded: false, errorMessage: String(repeating: "X", count: 700))
-                            if let badData = try? JSONEncoder().encode(badAck) {
-                                sess.sendEncrypted(type: .fileDropAck, payload: badData)
-                            }
+                            // First send three oversized/invalid ACKs (F16): >512 err, >2048 path, >16 KiB raw payload -> ALL must be ignored!
+                            let badErrAck = FileDropAckPayload(transferID: off.transferID, succeeded: false, errorMessage: String(repeating: "X", count: 700))
+                            if let d = try? JSONEncoder().encode(badErrAck) { sess.sendEncrypted(type: .fileDropAck, payload: d) }
+                            let badPathAck = FileDropAckPayload(transferID: off.transferID, succeeded: true, savedPath: "/" + String(repeating: "a", count: 2200))
+                            if let d = try? JSONEncoder().encode(badPathAck) { sess.sendEncrypted(type: .fileDropAck, payload: d) }
+                            sess.sendEncrypted(type: .fileDropAck, payload: Data(repeating: 0x20, count: MacLinkConstants.maxAckPayloadBytes + 64))
                             // Then send a valid negative ACK immediately (N07) -> must abort sender without duplicate failure callback!
                             let nack = FileDropAckPayload(transferID: off.transferID, succeeded: false, errorMessage: "磁盘已满")
                             if let nackData = try? JSONEncoder().encode(nack) {
@@ -1948,12 +2126,13 @@ struct MacLinkSelftestMain {
             try check(cli.transferCountersSnapshot.activeOutbound == 0, "Negative ACK must abort outbound fileDrop immediately (N07)")
             try check(!dupTermFired.value, "Negative ACK abort must suppress duplicate generic termination callback (N07)")
 
-            // N10: Bounds check helper rejects unsafe benchmark CLI args without trapping!
+            // N10 + H04: Bounds check helper rejects unsafe or over-budget benchmark CLI args without trapping!
             try check(parseServerBenchArgs("0") == nil, "Server port 0 must fail")
             try check(parseClientBenchArgs(portStr: "65535", sizeStr: "10") == nil, "Client port 65535 must fail before port+1 overflow (N10)")
-            try check(parseClientBenchArgs(portStr: "53989", sizeStr: "-5") == nil, "Negative sizeMB must fail before 0..<sizeMB trap (N10)")
-            try check(parseClientBenchArgs(portStr: "53989", sizeStr: "0") == nil, "Zero sizeMB must fail (N10)")
-            try check(parseClientBenchArgs(portStr: "53989", sizeStr: "16") != nil, "Valid bench args must pass")
+            try check(parseClientBenchArgs(portStr: "43989", sizeStr: "-5") == nil, "Negative sizeMB must fail before 0..<sizeMB trap (N10)")
+            try check(parseClientBenchArgs(portStr: "43989", sizeStr: "0") == nil, "Zero sizeMB must fail (N10)")
+            try check(parseClientBenchArgs(portStr: "43989", sizeStr: "4096") == nil, "sizeMB > 2048 default archive cap must fail (H04)")
+            try check(parseClientBenchArgs(portStr: "43989", sizeStr: "16") != nil, "Valid bench args must pass")
         }
 
         print("\n=== MacLinkSelftest Summary: \(passed) PASSED, \(failed) FAILED ===")

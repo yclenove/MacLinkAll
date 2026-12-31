@@ -285,22 +285,58 @@ public enum DirectoryArchive {
             }
         }
 
-        // Create isolated private staging directory on the SAME volume for atomic move
-        let stagingDir = destParent.appendingPathComponent(".maclink-stage-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        var published = false
-        defer {
-            if !published {
-                try? fm.removeItem(at: stagingDir)
-            }
+        // Create isolated private staging directory on the SAME volume anchored to `destParentFD` (H01)
+        let canonicalDestParent = destParent.resolvingSymlinksInPath().standardizedFileURL
+        let destParentFD = Darwin.open(canonicalDestParent.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard destParentFD >= 0 else {
+            throw MacLinkError.ioFailure("Failed to open destination parent directory (errno \(errno))")
         }
+        defer { Darwin.close(destParentFD) }
 
-        let canonicalStaging = stagingDir.resolvingSymlinksInPath().standardizedFileURL
-        let stagingFD = Darwin.open(canonicalStaging.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        let stagingName = ".maclink-stage-\(UUID().uuidString)"
+        let stagingDir = canonicalDestParent.appendingPathComponent(stagingName, isDirectory: true)
+        guard Darwin.mkdirat(destParentFD, stagingName, 0o700) == 0 else {
+            throw MacLinkError.ioFailure("Failed to create staging directory (errno \(errno))")
+        }
+        let stagingFD = Darwin.openat(destParentFD, stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard stagingFD >= 0 else {
+            _ = Darwin.unlinkat(destParentFD, stagingName, AT_REMOVEDIR)
             throw MacLinkError.ioFailure("Failed to open staging directory (errno \(errno))")
         }
         defer { Darwin.close(stagingFD) }
+
+        struct DirIdentity: Hashable {
+            let dev: dev_t
+            let ino: ino_t
+        }
+
+        func statIdentity(of fd: Int32, pathLabel: String) throws -> DirIdentity {
+            var st = Darwin.stat()
+            guard Darwin.fstat(fd, &st) == 0 else {
+                throw MacLinkError.ioFailure("fstat failed for \(pathLabel) (errno \(errno))")
+            }
+            guard (st.st_mode & S_IFMT) == S_IFDIR else {
+                throw MacLinkError.unsafeArchivePath("Non-directory inode for \(pathLabel)")
+            }
+            return DirIdentity(dev: st.st_dev, ino: st.st_ino)
+        }
+
+        let stagingRootIdentity = try statIdentity(of: stagingFD, pathLabel: "<staging-root>")
+        var published = false
+        defer {
+            if !published {
+                // Only clean up stagingDir if its on-disk identity still matches what we created (H01)!
+                let checkFD = Darwin.openat(destParentFD, stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                if checkFD >= 0 {
+                    let matches = (try? statIdentity(of: checkFD, pathLabel: "<staging-root>")) == stagingRootIdentity
+                    Darwin.close(checkFD)
+                    if matches {
+                        try? fm.removeItem(at: stagingDir)
+                    }
+                }
+            }
+        }
+        let canonicalStaging = stagingDir.standardizedFileURL
 
         let inHandle = try FileHandle(forReadingFrom: archiveURL)
         defer { try? inHandle.close() }
@@ -327,74 +363,32 @@ public enum DirectoryArchive {
             throw MacLinkError.archiveTooLarge(archiveSize)
         }
 
-        struct DirIdentity: Hashable {
-            let dev: dev_t
-            let ino: ino_t
-        }
-
-        func statIdentity(of fd: Int32, pathLabel: String) throws -> DirIdentity {
-            var st = Darwin.stat()
-            guard Darwin.fstat(fd, &st) == 0 else {
-                throw MacLinkError.ioFailure("fstat failed for \(pathLabel) (errno \(errno))")
-            }
-            guard (st.st_mode & S_IFMT) == S_IFDIR else {
-                throw MacLinkError.unsafeArchivePath("Non-directory inode for \(pathLabel)")
-            }
-            return DirIdentity(dev: st.st_dev, ino: st.st_ino)
-        }
-
         var extractedPayloadBytes: UInt64 = 0
         var topLevelOrder: [String] = []
         var seenTop: Set<String> = []
         var seenNormalizedPaths: Set<String> = []
-        /// F05 fix: Exact raw UTF-8 byte-keyed registries (bypassing Swift String canonical equivalence!) + `(dev, ino)` verification!
+        /// F05 + R01 fix: Exact raw UTF-8 byte-keyed registries + compact tree structure for O(N) post-order DFS verification!
         var explicitDirectoryPathBytes: Set<[UInt8]> = []
         var implicitDirectoryPathBytes: Set<[UInt8]> = []
         var dirIdentityByPathBytes: [[UInt8]: DirIdentity] = [:]
         var seenDirInodes: Set<DirIdentity> = []
-        var implicitDirRecords: [(components: [String], pathBytes: [UInt8], expectedIdentity: DirIdentity)] = []
-        var deferredDirPermissions: [(components: [String], pathBytes: [UInt8], expectedIdentity: DirIdentity, mode: mode_t)] = []
+        var dirChildrenByParentBytes: [[UInt8]: [(leaf: String, pathBytes: [UInt8], expectedIdentity: DirIdentity)]] = [:]
+        var explicitDirModeByPathBytes: [[UInt8]: mode_t] = [:]
+        var totalCreatedDirCount = 0
 
-        /// Opens/verifies a directory chain strictly from `stagingFD`, closing every intermediate FD on ANY error path (N04).
-        func openVerifiedDirectoryChain(components: [String], expectedLeafIdentity: DirIdentity, label: String) throws -> Int32 {
-            var curFD = Darwin.dup(stagingFD)
-            guard curFD >= 0 else {
-                throw MacLinkError.ioFailure("dup stagingFD failed during verification (errno \(errno))")
+        func registerCreatedDirectory(parentBytes: [UInt8], leafName: String, pathBytes: [UInt8], identity: DirIdentity, explicit: Bool) throws {
+            totalCreatedDirCount += 1
+            guard totalCreatedDirCount <= MacLinkConstants.maxArchiveEntries else {
+                throw MacLinkError.archiveTooLarge(extractedPayloadBytes)
             }
-            defer {
-                if curFD >= 0 { Darwin.close(curFD) }
+            seenDirInodes.insert(identity)
+            dirIdentityByPathBytes[pathBytes] = identity
+            dirChildrenByParentBytes[parentBytes, default: []].append((leafName, pathBytes, identity))
+            if explicit {
+                explicitDirectoryPathBytes.insert(pathBytes)
+            } else {
+                implicitDirectoryPathBytes.insert(pathBytes)
             }
-            var prefixBytes: [UInt8] = []
-            for comp in components {
-                if !prefixBytes.isEmpty { prefixBytes.append(0x2F) }
-                prefixBytes.append(contentsOf: comp.utf8)
-                let prefixLabel = String(decoding: prefixBytes, as: UTF8.self)
-                let nextFD = Darwin.openat(curFD, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-                Darwin.close(curFD)
-                curFD = -1
-                guard nextFD >= 0 else {
-                    throw MacLinkError.unsafeArchivePath("Directory vanished or became non-directory before publish: \(prefixLabel)")
-                }
-                let ident: DirIdentity
-                do {
-                    ident = try statIdentity(of: nextFD, pathLabel: prefixLabel)
-                } catch {
-                    Darwin.close(nextFD)
-                    throw error
-                }
-                guard let expectedPrefixIdent = dirIdentityByPathBytes[prefixBytes], ident == expectedPrefixIdent else {
-                    Darwin.close(nextFD)
-                    throw MacLinkError.unsafeArchivePath("Directory identity mismatch during verification: \(prefixLabel)")
-                }
-                curFD = nextFD
-            }
-            let leafIdent = try statIdentity(of: curFD, pathLabel: label)
-            guard leafIdent == expectedLeafIdentity else {
-                throw MacLinkError.unsafeArchivePath("Leaf directory identity changed before publish: \(label)")
-            }
-            let owned = curFD
-            curFD = -1
-            return owned
         }
 
         /// Opens/creates ancestor directory chain strictly via `openat(O_DIRECTORY | O_NOFOLLOW)` + `mkdirat` + `fstat(dev, ino)`,
@@ -408,9 +402,8 @@ public enum DirectoryArchive {
                 if currentFD >= 0 { Darwin.close(currentFD) }
             }
             var prefixBytes: [UInt8] = []
-            var ancestorComponents: [String] = []
             for comp in ancestors {
-                ancestorComponents.append(comp)
+                let parentBytes = prefixBytes
                 if !prefixBytes.isEmpty { prefixBytes.append(0x2F) } // '/'
                 prefixBytes.append(contentsOf: comp.utf8)
                 let label = String(decoding: prefixBytes, as: UTF8.self)
@@ -444,10 +437,12 @@ public enum DirectoryArchive {
                         Darwin.close(nextFD)
                         throw MacLinkError.unsafeArchivePath("Duplicate directory inode detected for \(label)")
                     }
-                    seenDirInodes.insert(ident)
-                    dirIdentityByPathBytes[prefixBytes] = ident
-                    implicitDirectoryPathBytes.insert(prefixBytes)
-                    implicitDirRecords.append((ancestorComponents, prefixBytes, ident))
+                    do {
+                        try registerCreatedDirectory(parentBytes: parentBytes, leafName: comp, pathBytes: prefixBytes, identity: ident, explicit: false)
+                    } catch {
+                        Darwin.close(nextFD)
+                        throw error
+                    }
                     currentFD = nextFD
                 } else if errno == EEXIST {
                     // Strictly require EXACT raw UTF-8 byte match (rejects NFC vs NFD & Unicode case-folding aliases!)
@@ -539,8 +534,8 @@ public enum DirectoryArchive {
                 let parentFD = try openParentDirectoryFD(for: ancestors)
                 defer { Darwin.close(parentFD) }
 
+                let parentPathBytes: [UInt8] = ancestors.isEmpty ? [] : Array(ancestors.joined(separator: "/").utf8)
                 let mkRes = Darwin.mkdirat(parentFD, leafName, 0o755)
-                let dirIdent: DirIdentity
                 if mkRes == 0 {
                     // F05 fix: Refuse silent recreation if this exact directory path was already registered!
                     guard dirIdentityByPathBytes[exactPathBytes] == nil,
@@ -553,13 +548,11 @@ public enum DirectoryArchive {
                         throw MacLinkError.ioFailure("openat failed after mkdirat for \(safePath) (errno \(errno))")
                     }
                     defer { Darwin.close(verifyFD) }
-                    dirIdent = try statIdentity(of: verifyFD, pathLabel: safePath)
+                    let dirIdent = try statIdentity(of: verifyFD, pathLabel: safePath)
                     guard !seenDirInodes.contains(dirIdent) else {
                         throw MacLinkError.unsafeArchivePath("Duplicate directory inode on path: \(safePath)")
                     }
-                    seenDirInodes.insert(dirIdent)
-                    dirIdentityByPathBytes[exactPathBytes] = dirIdent
-                    explicitDirectoryPathBytes.insert(exactPathBytes)
+                    try registerCreatedDirectory(parentBytes: parentPathBytes, leafName: leafName, pathBytes: exactPathBytes, identity: dirIdent, explicit: true)
                 } else if errno == EEXIST {
                     // Only permit reusing if this EXACT raw UTF-8 path was previously created implicitly for an earlier child entry
                     guard let recordedIdent = dirIdentityByPathBytes[exactPathBytes],
@@ -576,12 +569,11 @@ public enum DirectoryArchive {
                     guard actualIdent == recordedIdent else {
                         throw MacLinkError.unsafeArchivePath("Directory identity changed before explicit entry: \(safePath)")
                     }
-                    dirIdent = actualIdent
                     explicitDirectoryPathBytes.insert(exactPathBytes)
                 } else {
                     throw MacLinkError.ioFailure("Failed to create directory \(safePath) (errno \(errno))")
                 }
-                deferredDirPermissions.append((components, exactPathBytes, dirIdent, mode))
+                explicitDirModeByPathBytes[exactPathBytes] = mode
             } else if typeByte == entryTypeFile {
                 let parentFD = try openParentDirectoryFD(for: ancestors)
                 defer { Darwin.close(parentFD) }
@@ -613,40 +605,69 @@ public enum DirectoryArchive {
             }
         }
 
-        // F05 + N04 fix: Re-verify ALL pure implicit parent directories AND restore explicit directory permissions bottom-up,
-        // checking exact `(dev, ino)` identity for every component with guaranteed FD cleanup!
-        for rec in implicitDirRecords where !explicitDirectoryPathBytes.contains(rec.pathBytes) {
-            let label = String(decoding: rec.pathBytes, as: UTF8.self)
-            let dirFD = try openVerifiedDirectoryChain(
-                components: rec.components,
-                expectedLeafIdentity: rec.expectedIdentity,
-                label: label
-            )
-            Darwin.close(dirFD)
-        }
-        for item in deferredDirPermissions.sorted(by: { $0.components.count > $1.components.count }) {
-            let label = String(decoding: item.pathBytes, as: UTF8.self)
-            let curFD = try openVerifiedDirectoryChain(
-                components: item.components,
-                expectedLeafIdentity: item.expectedIdentity,
-                label: label
-            )
-            defer { Darwin.close(curFD) }
-            guard Darwin.fchmod(curFD, item.mode) == 0 else {
-                throw MacLinkError.ioFailure("fchmod failed for directory \(label) (errno \(errno))")
+        // F05 + R01 + N04 fix: Single O(N) post-order DFS verifies EVERY implicit & explicit directory node
+        // with exact `(dev, ino)` identity and restores explicit POSIX permissions strictly bottom-up (depth <= 64 open FDs)!
+        func verifyAndRestoreSubtree(parentFD: Int32, parentPathBytes: [UInt8]) throws {
+            guard let children = dirChildrenByParentBytes[parentPathBytes] else { return }
+            for child in children {
+                let label = String(decoding: child.pathBytes, as: UTF8.self)
+                let childFD = Darwin.openat(parentFD, child.leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                guard childFD >= 0 else {
+                    throw MacLinkError.unsafeArchivePath("Directory vanished or became non-directory before publish: \(label)")
+                }
+                defer { Darwin.close(childFD) }
+                let ident = try statIdentity(of: childFD, pathLabel: label)
+                guard ident == child.expectedIdentity else {
+                    throw MacLinkError.unsafeArchivePath("Directory identity mismatch before publish: \(label)")
+                }
+                try verifyAndRestoreSubtree(parentFD: childFD, parentPathBytes: child.pathBytes)
+                if let explicitMode = explicitDirModeByPathBytes[child.pathBytes] {
+                    guard Darwin.fchmod(childFD, explicitMode) == 0 else {
+                        throw MacLinkError.ioFailure("fchmod failed for directory \(label) (errno \(errno))")
+                    }
+                }
             }
         }
+        try verifyAndRestoreSubtree(parentFD: stagingFD, parentPathBytes: [])
         guard Darwin.fchmod(stagingFD, 0o755) == 0 else {
             throw MacLinkError.ioFailure("fchmod failed on staging root (errno \(errno))")
         }
 
-        // Ensure unique final destination (zero same-second overwrite)
-        let finalRoot = uniqueDestinationDirectory(for: destinationRoot)
-        try fm.moveItem(at: stagingDir, to: finalRoot)
-        published = true
+        // H01 fix: Re-verify staging root identity via `openat(destParentFD)` immediately before atomic non-overwriting `renameatx_np(RENAME_EXCL)`!
+        let verifyRootFD = Darwin.openat(destParentFD, stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard verifyRootFD >= 0 else {
+            throw MacLinkError.unsafeArchivePath("Staging root vanished before publish (errno \(errno))")
+        }
+        let currentRootIdent: DirIdentity
+        do {
+            currentRootIdent = try statIdentity(of: verifyRootFD, pathLabel: "<staging-root>")
+        } catch {
+            Darwin.close(verifyRootFD)
+            throw error
+        }
+        Darwin.close(verifyRootFD)
+        guard currentRootIdent == stagingRootIdentity else {
+            throw MacLinkError.unsafeArchivePath("Staging root identity changed before publish")
+        }
 
-        let canonicalFinal = finalRoot.resolvingSymlinksInPath().standardizedFileURL
-        return topLevelOrder.map { canonicalFinal.appendingPathComponent($0) }
+        let baseName = destinationRoot.lastPathComponent
+        var finalName = baseName
+        var suffix = 2
+        while true {
+            if Darwin.renameatx_np(destParentFD, stagingName, destParentFD, finalName, UInt32(RENAME_EXCL)) == 0 {
+                published = true
+                break
+            }
+            if errno == EEXIST {
+                finalName = "\(baseName)-\(suffix)"
+                suffix += 1
+                continue
+            }
+            throw MacLinkError.ioFailure("Atomic publish renameatx_np failed (errno \(errno))")
+        }
+
+        let finalRoot = canonicalDestParent.appendingPathComponent(finalName, isDirectory: true)
+        return topLevelOrder.map { finalRoot.appendingPathComponent($0) }
     }
 
     public static func sha256OfFile(_ fileURL: URL) throws -> String {
@@ -694,23 +715,6 @@ public enum DirectoryArchive {
         defer { try? FileManager.default.removeItem(at: tmp) }
         try data.write(to: tmp, options: .atomic)
         return try unpackFromFile(archiveURL: tmp, expectedSHA256: expectedSHA256, to: destinationRoot, maxPayloadBytes: maxBytes)
-    }
-
-    private static func uniqueDestinationDirectory(for desired: URL) -> URL {
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: desired.path) {
-            return desired
-        }
-        let base = desired.lastPathComponent
-        let parent = desired.deletingLastPathComponent()
-        var idx = 2
-        while true {
-            let candidate = parent.appendingPathComponent("\(base)-\(idx)", isDirectory: true)
-            if !fm.fileExists(atPath: candidate.path) {
-                return candidate
-            }
-            idx += 1
-        }
     }
 
     private static func posixPermissions(of url: URL) -> UInt16 {

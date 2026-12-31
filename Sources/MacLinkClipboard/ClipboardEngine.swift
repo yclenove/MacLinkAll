@@ -138,11 +138,14 @@ public struct OutboundClipboardPayload: Sendable {
     public let source: TransferSource
     /// S0-09 + F02: mandatory non-empty bound target peerID frozen at first pasteboard observation
     public let targetPeerID: String
+    /// H02: concealed policy epoch captured at observation/replay time so outbound network queueing rejects stale secrets after off->on toggle
+    public let capturedConcealedEpoch: UInt64?
 
-    public init(offer: ClipOfferPayload, source: TransferSource, targetPeerID: String) {
+    public init(offer: ClipOfferPayload, source: TransferSource, targetPeerID: String, capturedConcealedEpoch: UInt64? = nil) {
         self.offer = offer
         self.source = source
         self.targetPeerID = targetPeerID
+        self.capturedConcealedEpoch = capturedConcealedEpoch
     }
 }
 
@@ -233,7 +236,7 @@ public final class ClipboardEngine {
 
     public let concealedPolicy: ConcealedPolicyState
 
-    private let localPeerID: String
+    private var localPeerID: String
     private let pasteboard: NSPasteboard
     private let loopGuard: LoopGuard
     private var pollTimer: Timer?
@@ -270,6 +273,12 @@ public final class ClipboardEngine {
         self.concealedPolicy = concealedPolicy ?? ConcealedPolicyState(enabled: settings.syncConcealedPasswords)
         self.concealedPolicy.setEnabled(settings.syncConcealedPasswords)
         self.loopGuard = LoopGuard(localPeerID: localPeerID)
+    }
+
+    /// F10 fix: Syncs local peerID into both ClipboardEngine and LoopGuard after Keychain identity recovery!
+    public func updateLocalPeerID(_ newPeerID: String) {
+        localPeerID = newPeerID
+        loopGuard.updateLocalPeerID(newPeerID)
     }
 
     public func start() {
@@ -444,7 +453,7 @@ public final class ClipboardEngine {
                         }
                     }
                     if liveShouldBroadcast, let targetPeerID = boundPeerID, self.currentActivePeerID() == targetPeerID {
-                        self.dispatchOutboundWithHonestStatus(OutboundClipboardPayload(offer: offer, source: .inline(data), targetPeerID: targetPeerID))
+                        self.dispatchOutboundWithHonestStatus(OutboundClipboardPayload(offer: offer, source: .inline(data), targetPeerID: targetPeerID, capturedConcealedEpoch: capturedConcealedEpoch))
                     } else {
                         self.onStatusNotice?("已写入本机剪贴板（当前未连接或已暂停跨机同步）")
                     }
@@ -468,7 +477,7 @@ public final class ClipboardEngine {
                     }
                 }
                 if shouldBroadcast, let targetPeerID = boundPeerID, currentActivePeerID() == targetPeerID {
-                    dispatchOutboundWithHonestStatus(OutboundClipboardPayload(offer: offer, source: .inline(data), targetPeerID: targetPeerID))
+                    dispatchOutboundWithHonestStatus(OutboundClipboardPayload(offer: offer, source: .inline(data), targetPeerID: targetPeerID, capturedConcealedEpoch: capturedConcealedEpoch))
                 } else {
                     onStatusNotice?("已写入本机剪贴板（当前未连接或已暂停跨机同步）")
                 }
@@ -525,7 +534,7 @@ public final class ClipboardEngine {
                             }
                         }
                         if liveShouldBroadcast, let targetPeerID = boundPeerID, self.currentActivePeerID() == targetPeerID {
-                            self.dispatchOutboundWithHonestStatus(OutboundClipboardPayload(offer: offer, source: .inline(imgData), targetPeerID: targetPeerID))
+                            self.dispatchOutboundWithHonestStatus(OutboundClipboardPayload(offer: offer, source: .inline(imgData), targetPeerID: targetPeerID, capturedConcealedEpoch: capturedConcealedEpoch))
                         } else {
                             self.onStatusNotice?("已写入本机剪贴板（当前未连接或已暂停跨机同步）")
                         }
@@ -992,7 +1001,21 @@ public final class ClipboardEngine {
                         fromRemote: false
                     )
                     if let targetPeerID = validatedTargetPeerID, self.currentActivePeerID() == targetPeerID {
-                        self.onOutboundReady?(OutboundClipboardPayload(offer: offer, source: .inline(outboundBytes), targetPeerID: targetPeerID)) { _ in }
+                        let epoch: UInt64? = isConcealed ? expectedConcealedEpoch : nil
+                        let payload = OutboundClipboardPayload(offer: offer, source: .inline(outboundBytes), targetPeerID: targetPeerID, capturedConcealedEpoch: epoch)
+                        self.onOutboundReady?(payload) { [weak self] result in
+                            guard isConcealed else { return }
+                            Task { @MainActor [weak self] in
+                                guard let self, self.settings.hideConcealedFromHistory else { return }
+                                switch result {
+                                case .acceptedForSend: break
+                                case .sentToWire: self.onStatusNotice?("已加密发送密码（历史已隐身）")
+                                case .rejected(let reason): self.onStatusNotice?("密码跨机发送失败（\(reason)，历史已隐身）")
+                                }
+                            }
+                        }
+                    } else if isConcealed && self.settings.hideConcealedFromHistory {
+                        self.onStatusNotice?("已复制密码（当前未连接或设备已切换，历史已隐身）")
                     }
                 }
             }
@@ -1060,7 +1083,21 @@ public final class ClipboardEngine {
             fromRemote: false
         )
         if let targetPeerID = validatedTargetPeerID, currentActivePeerID() == targetPeerID {
-            onOutboundReady?(OutboundClipboardPayload(offer: offer, source: .inline(wireData), targetPeerID: targetPeerID)) { _ in }
+            let epoch: UInt64? = isConcealed ? expectedConcealedEpoch : nil
+            let payload = OutboundClipboardPayload(offer: offer, source: .inline(wireData), targetPeerID: targetPeerID, capturedConcealedEpoch: epoch)
+            onOutboundReady?(payload) { [weak self] result in
+                guard isConcealed else { return }
+                Task { @MainActor [weak self] in
+                    guard let self, self.settings.hideConcealedFromHistory else { return }
+                    switch result {
+                    case .acceptedForSend: break
+                    case .sentToWire: self.onStatusNotice?("已加密发送密码（历史已隐身）")
+                    case .rejected(let reason): self.onStatusNotice?("密码跨机发送失败（\(reason)，历史已隐身）")
+                    }
+                }
+            }
+        } else if isConcealed && settings.hideConcealedFromHistory {
+            onStatusNotice?("已复制密码（当前未连接或设备已切换，历史已隐身）")
         }
     }
 
@@ -1278,6 +1315,22 @@ public final class ClipboardEngine {
                 }
             }
 
+            // R03 fix: Ensure at least one valid pasteboard image representation exists (e.g. JPEG/HEIC with both TIFF transcode
+            // and dual-write disabled) BEFORE wiping the user's current pasteboard!
+            if pngBytes == nil && tiffBytes == nil && cachedFileURL == nil {
+                if let meta = ImageTranscoder.inspectMetadata(imageData),
+                   meta.pixelCount <= ImageTranscoder.maxTIFFTranscodePixels {
+                    pngBytes = ImageTranscoder.transcodeToPNG(imageData)
+                }
+            }
+            guard pngBytes != nil || tiffBytes != nil || cachedFileURL != nil else {
+                leaseRelease?.release()
+                if let onDone {
+                    Task { @MainActor in onDone(false) }
+                }
+                return
+            }
+
             let thumb = isConcealed ? nil : ImageTranscoder.makeThumbnailPNG(imageData, maxPixelSize: 96)
 
             Task { @MainActor [weak self] in
@@ -1362,7 +1415,10 @@ public final class ClipboardEngine {
         fromRemote: Bool
     ) {
         if offer.isConcealed && settings.hideConcealedFromHistory {
-            onStatusNotice?(fromRemote ? "已加密接收密码（历史已隐身）" : "已加密同步密码（历史已隐身）")
+            // H03 fix: Do NOT falsely claim outbound concealed copy is synced before transport confirms wire send!
+            if fromRemote {
+                onStatusNotice?("已加密接收密码（历史已隐身）")
+            }
             return
         }
         let entry = ClipboardHistoryItem(

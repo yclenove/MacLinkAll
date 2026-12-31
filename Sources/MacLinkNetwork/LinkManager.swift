@@ -262,6 +262,8 @@ private final class OutboundStreamingTransfer: @unchecked Sendable {
     let isLargeStream: Bool
     let isClipboard: Bool
     let isConcealed: Bool
+    /// H02: Concealed policy epoch captured at pasteboard observation / replay time
+    let capturedConcealedEpoch: UInt64?
     /// S1-08: HLC stamped at enqueue time so an older queued file NEVER gets a newer HLC than interleaved text
     let offerHLC: HLCStamp
 
@@ -276,6 +278,7 @@ private final class OutboundStreamingTransfer: @unchecked Sendable {
     var onAllChunksSent: (@Sendable () -> Void)?
     var onTransferTerminated: (@Sendable (Bool) -> Void)?
     var onSendResult: (@Sendable (ClipboardSendResult) -> Void)?
+    private var acceptedNotified = false
     private var terminatedNotified = false
     private var terminalResultNotified = false
 
@@ -283,6 +286,7 @@ private final class OutboundStreamingTransfer: @unchecked Sendable {
         kind: Kind,
         source: TransferSource,
         offerHLC: HLCStamp,
+        capturedConcealedEpoch: UInt64? = nil,
         onAllChunksSent: (@Sendable () -> Void)? = nil,
         onTransferTerminated: (@Sendable (Bool) -> Void)? = nil,
         onSendResult: (@Sendable (ClipboardSendResult) -> Void)? = nil
@@ -290,6 +294,7 @@ private final class OutboundStreamingTransfer: @unchecked Sendable {
         self.kind = kind
         self.source = source
         self.offerHLC = offerHLC
+        self.capturedConcealedEpoch = capturedConcealedEpoch
         self.onAllChunksSent = onAllChunksSent
         self.onTransferTerminated = onTransferTerminated
         self.onSendResult = onSendResult
@@ -333,6 +338,13 @@ private final class OutboundStreamingTransfer: @unchecked Sendable {
                 (try fh.read(upToCount: chunkSize)) ?? Data()
             }
         }
+    }
+
+    /// F21 fix: Guarantees `.acceptedForSend` is emitted strictly BEFORE any terminal `.sentToWire` / `.rejected` callback!
+    func notifyAcceptedIfPending() {
+        guard !acceptedNotified, !terminalResultNotified else { return }
+        acceptedNotified = true
+        onSendResult?(.acceptedForSend)
     }
 
     func cleanup(completedNormally: Bool = false, suppressCallbacks: Bool = false, failureReason: String? = nil) {
@@ -658,15 +670,43 @@ private final class ColdStartOnceGate: @unchecked Sendable {
     }
 }
 
-// MARK: - LinkManager v0.1.6 (Protocol v3)
+private final class ProcessReadyFileRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var paths: Set<String> = []
+
+    func insert(_ path: String) {
+        lock.withLock {
+            _ = paths.insert(path)
+        }
+    }
+
+    func remove(_ path: String) {
+        lock.withLock {
+            _ = paths.remove(path)
+        }
+    }
+
+    func snapshot() -> Set<String> {
+        lock.withLock { paths }
+    }
+}
+
+// MARK: - LinkManager v0.1.7 (Protocol v3)
 
 public final class LinkManager: @unchecked Sendable {
-    public private(set) var localIdentity: PeerIdentity
+    /// R02 fix: Lock-protected `localIdentity` so `@unchecked Sendable` concurrent readers never race identity recovery!
+    private let identityLock = NSLock()
+    private var _localIdentity: PeerIdentity
+    public var localIdentity: PeerIdentity {
+        identityLock.withLock { _localIdentity }
+    }
     public let clock = HybridLogicalClock()
     public let concealedPolicy: ConcealedPolicyState
     public weak var delegate: LinkManagerDelegate?
 
     private static let coldStartGate = ColdStartOnceGate()
+    /// F12 fix: Process-wide ready-file ownership registry so multiple `LinkManager` instances sharing the same PID dir protect each other!
+    private static let processReadyRegistry = ProcessReadyFileRegistry()
     private var deviceSigningKey: Curve25519.Signing.PrivateKey?
     private var identityLockReason: String?
     private let queue = DispatchQueue(label: "com.maclinkall.network", qos: .userInitiated)
@@ -676,10 +716,6 @@ public final class LinkManager: @unchecked Sendable {
     /// F06: End-to-end inbound inline memory bytes held by async consumers until their `PayloadMemoryLease` releases
     private let inboundMemoryLock = NSLock()
     private var _deliveredInboundMemoryBytes: UInt64 = 0
-
-    /// F12: Active ready-file ownership registry preventing runtime sweep from deleting files still queued for unpack
-    private let readyFilesLock = NSLock()
-    private var activeReadyFilePaths: Set<String> = []
 
     private var config: LinkConfig
     private var generation: UInt64 = 0
@@ -743,7 +779,7 @@ public final class LinkManager: @unchecked Sendable {
         cacheBaseDirectory: URL? = nil,
         enableBonjour: Bool = true
     ) {
-        self.localIdentity = localIdentity
+        self._localIdentity = localIdentity
         self.config = config
         self.deviceSigningKey = deviceSigningKey
         self.enableBonjour = enableBonjour
@@ -762,11 +798,11 @@ public final class LinkManager: @unchecked Sendable {
             .appendingPathComponent("MacLinkAll", isDirectory: true)
     }
 
-    /// F10: Unlocks networking once a persistent Keychain-backed Ed25519 device signing key is successfully loaded.
+    /// F10 + R02: Unlocks networking once a persistent Keychain-backed Ed25519 device signing key is successfully loaded.
     public func unlockWithDeviceIdentity(identity: PeerIdentity, signingKey: Curve25519.Signing.PrivateKey) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.localIdentity = identity
+            self.identityLock.withLock { self._localIdentity = identity }
             self.deviceSigningKey = signingKey
             self.identityLockReason = nil
             guard self.isRunning, !self.isSleeping else { return }
@@ -791,7 +827,7 @@ public final class LinkManager: @unchecked Sendable {
         return _deliveredInboundMemoryBytes
     }
 
-    /// Test helper: read-only snapshot of sender/receiver slot counts for independent cancellation & upgrade verification.
+    /// Test helper: read-only snapshot of sender/receiver slot & pending inbound counts.
     public var transferCountersSnapshot: (activeOutbound: Int, queuedOutbound: Int, deferredOutbound: Int, activeInbound: Int) {
         queue.sync {
             let activeOut = (activePeer?.activeSmallOutbound != nil ? 1 : 0) + (activePeer?.activeLargeOutbound != nil ? 1 : 0)
@@ -802,16 +838,17 @@ public final class LinkManager: @unchecked Sendable {
         }
     }
 
+    public var pendingInboundCountForTesting: Int {
+        queue.sync {
+            pendingByID.values.filter { $0.targetKey.hasPrefix("inbound:") }.count
+        }
+    }
+
     private func registerReadyFileLease(for url: URL) -> PayloadMemoryLease {
         let stdPath = url.standardizedFileURL.path
-        readyFilesLock.withLock {
-            _ = activeReadyFilePaths.insert(stdPath)
-        }
-        return PayloadMemoryLease(byteCount: 0) { [weak self] _ in
-            guard let self else { return }
-            self.readyFilesLock.withLock {
-                _ = self.activeReadyFilePaths.remove(stdPath)
-            }
+        Self.processReadyRegistry.insert(stdPath)
+        return PayloadMemoryLease(byteCount: 0) { _ in
+            Self.processReadyRegistry.remove(stdPath)
         }
     }
 
@@ -1064,11 +1101,13 @@ public final class LinkManager: @unchecked Sendable {
         }
     }
 
-    /// S0-09 + F21: `expectedPeerID` is REQUIRED and non-empty; reports honest transport stage via `onResult`!
+    /// S0-09 + F21 + H02: `expectedPeerID` is REQUIRED and non-empty; propagates `capturedConcealedEpoch` into network queue
+    /// and guarantees strict `.acceptedForSend` -> `.sentToWire` / `.rejected` callback ordering!
     public func sendClipboard(
         offer: ClipOfferPayload,
         source: TransferSource,
         expectedPeerID: String,
+        capturedConcealedEpoch: UInt64? = nil,
         onResult: (@Sendable (ClipboardSendResult) -> Void)? = nil
     ) {
         queue.async { [weak self] in
@@ -1091,10 +1130,17 @@ public final class LinkManager: @unchecked Sendable {
                 onResult?(.rejected("对端未连接或设备已切换"))
                 return
             }
-            if offer.isConcealed && !self.concealedPolicy.isEnabled {
-                if case .file(let url, _, true) = source { try? FileManager.default.removeItem(at: url) }
-                onResult?(.rejected("已关闭密码跨机同步"))
-                return
+            let effectiveEpoch: UInt64?
+            if offer.isConcealed {
+                guard let epoch = capturedConcealedEpoch ?? self.concealedPolicy.captureIfAllowed(),
+                      self.concealedPolicy.isAllowed(capturedEpoch: epoch) else {
+                    if case .file(let url, _, true) = source { try? FileManager.default.removeItem(at: url) }
+                    onResult?(.rejected("已关闭密码跨机同步或策略已变更"))
+                    return
+                }
+                effectiveEpoch = epoch
+            } else {
+                effectiveEpoch = nil
             }
             let totalAfter = saturatingAdd(self.totalOutboundBytesIncludingDeferredLocked(on: peer), source.byteCount)
             guard source.byteCount <= MacLinkConstants.maxArchiveWireBytes,
@@ -1108,25 +1154,24 @@ public final class LinkManager: @unchecked Sendable {
                 kind: .clipboard(offer),
                 source: source,
                 offerHLC: self.clock.tick(),
+                capturedConcealedEpoch: effectiveEpoch,
                 onSendResult: onResult
             )
-            // F07: Cancel unconfirmed upgrade probes; if a probe already sent confirm and awaits server decision, bind deferred ownership to its txID!
+            // F07: Cancel unconfirmed upgrade probes; only attach to an awaiting probe whose replaced connection matches `activePeer`!
             self.cancelUnconfirmedUpgradeProbesLocked()
             if let probe = self.activeUpgradeProbeAwaitingConfirmLocked(),
+               probe.upgradeReplacedConnectionID == peer.id,
                let txID = probe.upgradeTransactionID {
                 self.deferredDuringUpgrade.append((transfer, expectedPeerID, txID))
-                onResult?(.acceptedForSend)
+                transfer.notifyAcceptedIfPending()
                 return
             }
-            let enqueued = self.enqueueOutboundTransferLocked(transfer, on: peer)
-            if enqueued {
-                onResult?(.acceptedForSend)
-            }
+            self.enqueueOutboundTransferLocked(transfer, on: peer)
         }
     }
 
-    public func sendClipboard(offer: ClipOfferPayload, data: Data, expectedPeerID: String, onResult: (@Sendable (ClipboardSendResult) -> Void)? = nil) {
-        sendClipboard(offer: offer, source: .inline(data), expectedPeerID: expectedPeerID, onResult: onResult)
+    public func sendClipboard(offer: ClipOfferPayload, data: Data, expectedPeerID: String, capturedConcealedEpoch: UInt64? = nil, onResult: (@Sendable (ClipboardSendResult) -> Void)? = nil) {
+        sendClipboard(offer: offer, source: .inline(data), expectedPeerID: expectedPeerID, capturedConcealedEpoch: capturedConcealedEpoch, onResult: onResult)
     }
 
     /// S0-06 + S0-09 + S1-11 + F07: requires explicit non-empty `expectedPeerID`, enforces total active+queued+deferred budget
@@ -1171,6 +1216,7 @@ public final class LinkManager: @unchecked Sendable {
             )
             self.cancelUnconfirmedUpgradeProbesLocked()
             if let probe = self.activeUpgradeProbeAwaitingConfirmLocked(),
+               probe.upgradeReplacedConnectionID == peer.id,
                let txID = probe.upgradeTransactionID {
                 self.deferredDuringUpgrade.append((transfer, expectedPeerID, txID))
                 onQueued(true)
@@ -1204,6 +1250,8 @@ public final class LinkManager: @unchecked Sendable {
             }
             peer.smallOutboundQueue.append(transfer)
         }
+        // F21 fix: Emit `.acceptedForSend` strictly BEFORE pumping so synchronous failure emits `.acceptedForSend` -> `.rejected` cleanly!
+        transfer.notifyAcceptedIfPending()
         pumpOutboundLocked(on: peer)
         return true
     }
@@ -1657,7 +1705,13 @@ public final class LinkManager: @unchecked Sendable {
     }
 
     private func activeUpgradeProbeAwaitingConfirmLocked() -> ActivePeerConnection? {
-        pendingByID.values.first { $0.isUpgradeProbe && $0.awaitingUpgradeConfirmFromServer && !$0.isClosed }
+        let currentActiveID = activePeer?.id
+        return pendingByID.values.first { probe in
+            probe.isUpgradeProbe
+                && probe.awaitingUpgradeConfirmFromServer
+                && !probe.isClosed
+                && (currentActiveID == nil || probe.upgradeReplacedConnectionID == currentActiveID)
+        }
     }
 
     private func hasPendingOutboundDialLocked() -> Bool {
@@ -2106,6 +2160,15 @@ public final class LinkManager: @unchecked Sendable {
                 existing.connection.viabilityUpdateHandler = nil
                 existing.connection.cancel()
             } else {
+                // F07 fix: While an upgrade probe is finishing across an old-link EOF (`activePeer == nil`),
+                // prevent ordinary inbound/pending connections from hijacking `activePeer` and discarding deferred transfers!
+                if confirmedUpgradeExistingID == nil && activeUpgradeProbeAwaitingConfirmLocked() != nil {
+                    peerConn.cleanupAllTransfers()
+                    peerConn.connection.stateUpdateHandler = nil
+                    peerConn.connection.viabilityUpdateHandler = nil
+                    peerConn.connection.cancel()
+                    return false
+                }
                 // S1-05: NEVER tear down an active transfer on existing connection (for EITHER same peer OR different peer)
                 if existing.hasActiveTransfers {
                     peerConn.cleanupAllTransfers()
@@ -2612,7 +2675,25 @@ public final class LinkManager: @unchecked Sendable {
     private func pumpOutboundLocked(on peerConn: ActivePeerConnection) {
         guard !peerConn.isClosed, let session = peerConn.session else { return }
 
-        // 1. Drain high-priority control frames FIRST (ping/pong/ACK/cancel NEVER wait behind data)
+        // F09 fix: When an active large stream is genuinely time-starved (>= 10s without wire progress) and only
+        // droppable control frames (`.ping`/`.peerStatus`) are queued with nothing in flight, force 1 fair chunk FIRST
+        // while keeping critical control frames (`.transferCancel`/`.fileDropAck`/`.pong`) strictly preemptive!
+        let now = Date()
+        let hasCriticalControlQueued = peerConn.controlSendQueue.contains {
+            $0.type == .transferCancel || $0.type == .fileDropAck || $0.type == .pong
+        }
+        if !peerConn.controlSendInFlight,
+           !hasCriticalControlQueued,
+           let large = peerConn.activeLargeOutbound,
+           now.timeIntervalSince(large.lastChunkWireSentAt) >= MacLinkConstants.largeLaneMaxStarvationSeconds {
+            let sent = pumpSingleTransferLocked(large, isSmallLane: false, maxChunksThisPass: 1, session: session, on: peerConn, bypassNonCriticalControlCheck: true)
+            if sent > 0 {
+                peerConn.consecutiveSmallChunksSent = 0
+                return
+            }
+        }
+
+        // 1. Drain high-priority control frames FIRST (ping/pong/ACK/cancel NEVER wait behind normal data)
         if !peerConn.controlSendInFlight, !peerConn.controlSendQueue.isEmpty {
             let item = peerConn.controlSendQueue.removeFirst()
             peerConn.controlSendQueueBytes = max(0, peerConn.controlSendQueueBytes - item.payload.count)
@@ -2656,7 +2737,6 @@ public final class LinkManager: @unchecked Sendable {
 
         // F09 fix: Strict per-chunk quota guarantees an active large stream NEVER waits behind more than
         // `smallFramesPerFairLargeChunk` (3) small chunks OR `largeLaneMaxStarvationSeconds` (10s)!
-        let now = Date()
         var remainingSmallQuota = MacLinkConstants.smallFramesPerFairLargeChunk
         if let large = peerConn.activeLargeOutbound {
             remainingSmallQuota = max(0, MacLinkConstants.smallFramesPerFairLargeChunk - peerConn.consecutiveSmallChunksSent)
@@ -2698,13 +2778,28 @@ public final class LinkManager: @unchecked Sendable {
         isSmallLane: Bool,
         maxChunksThisPass: Int,
         session: EncryptedSession,
-        on peerConn: ActivePeerConnection
+        on peerConn: ActivePeerConnection,
+        bypassNonCriticalControlCheck: Bool = false
     ) -> Int {
         let clearSlot: () -> Void = {
             if isSmallLane {
                 if peerConn.activeSmallOutbound === transfer { peerConn.activeSmallOutbound = nil }
             } else {
                 if peerConn.activeLargeOutbound === transfer { peerConn.activeLargeOutbound = nil }
+            }
+        }
+
+        // H02 fix: Re-verify captured concealed policy epoch immediately before sending offer/chunks/commit!
+        if transfer.isConcealed {
+            guard let epoch = transfer.capturedConcealedEpoch, concealedPolicy.isAllowed(capturedEpoch: epoch) else {
+                let abortedID = transfer.transferID
+                let alreadyOffered = transfer.offerSent
+                clearSlot()
+                transfer.cleanup(completedNormally: false, failureReason: "密码同步策略已变更")
+                if alreadyOffered {
+                    sendCancelControlLocked(transferID: abortedID, reason: "concealed_policy_changed", on: peerConn)
+                }
+                return 0
             }
         }
 
@@ -2736,7 +2831,7 @@ public final class LinkManager: @unchecked Sendable {
                 }
             } catch {
                 clearSlot()
-                transfer.cleanup(completedNormally: false)
+                transfer.cleanup(completedNormally: false, failureReason: error.localizedDescription)
                 pumpOutboundLocked(on: peerConn)
                 return 0
             }
@@ -2748,9 +2843,18 @@ public final class LinkManager: @unchecked Sendable {
         while transfer.nextChunkToSend < transfer.totalChunks
                 && transfer.inFlightChunks < MacLinkConstants.maxInFlightChunks
                 && chunksDispatched < maxChunksThisPass {
-            if !peerConn.controlSendQueue.isEmpty || peerConn.controlSendInFlight { break }
+            if !bypassNonCriticalControlCheck && (!peerConn.controlSendQueue.isEmpty || peerConn.controlSendInFlight) { break }
             if !isSmallLane && !isFairBoostPass && (peerConn.activeSmallOutbound != nil || !peerConn.smallOutboundQueue.isEmpty) {
                 break
+            }
+            if transfer.isConcealed {
+                guard let epoch = transfer.capturedConcealedEpoch, concealedPolicy.isAllowed(capturedEpoch: epoch) else {
+                    let abortedID = transfer.transferID
+                    clearSlot()
+                    transfer.cleanup(completedNormally: false, failureReason: "密码同步策略已变更")
+                    sendCancelControlLocked(transferID: abortedID, reason: "concealed_policy_changed", on: peerConn)
+                    return chunksDispatched
+                }
             }
 
             let chunkIdx = transfer.nextChunkToSend
@@ -2773,7 +2877,7 @@ public final class LinkManager: @unchecked Sendable {
             } catch {
                 let failedID = transfer.transferID
                 clearSlot()
-                transfer.cleanup(completedNormally: false)
+                transfer.cleanup(completedNormally: false, failureReason: error.localizedDescription)
                 sendCancelControlLocked(transferID: failedID, reason: error.localizedDescription, on: peerConn)
                 return chunksDispatched
             }
@@ -2784,9 +2888,20 @@ public final class LinkManager: @unchecked Sendable {
             transfer.commitSent = true
             switch transfer.kind {
             case .clipboard(let offer):
+                if transfer.isConcealed {
+                    guard let epoch = transfer.capturedConcealedEpoch, concealedPolicy.isAllowed(capturedEpoch: epoch) else {
+                        clearSlot()
+                        transfer.cleanup(completedNormally: false, failureReason: "密码同步策略已变更")
+                        sendCancelControlLocked(transferID: offer.transferID, reason: "concealed_policy_changed", on: peerConn)
+                        return chunksDispatched
+                    }
+                }
                 let commit = ClipCommitPayload(transferID: offer.transferID, sha256: offer.sha256)
-                if let commitBytes = try? JSONEncoder().encode(commit),
-                   let wire = try? FrameCodec.encodeWirePacket(body: try session.encrypt(WireFrame(type: .clipCommit, hlc: transfer.offerHLC, payload: commitBytes))) {
+                // F21 fix: Never fall through to `completedNormally: true` if commit encoding/encryption fails!
+                do {
+                    let commitBytes = try JSONEncoder().encode(commit)
+                    let encBody = try session.encrypt(WireFrame(type: .clipCommit, hlc: transfer.offerHLC, payload: commitBytes))
+                    let wire = try FrameCodec.encodeWirePacket(body: encBody)
                     sendRawLocked(wire, on: peerConn) { [weak self, weak peerConn, weak transfer] in
                         if let transfer {
                             if isSmallLane, peerConn?.activeSmallOutbound === transfer { peerConn?.activeSmallOutbound = nil }
@@ -2796,13 +2911,18 @@ public final class LinkManager: @unchecked Sendable {
                         if let self, let peerConn { self.pumpOutboundLocked(on: peerConn) }
                     }
                     return chunksDispatched
+                } catch {
+                    clearSlot()
+                    transfer.cleanup(completedNormally: false, failureReason: "提交帧编码或加密失败：\(error.localizedDescription)")
+                    sendCancelControlLocked(transferID: offer.transferID, reason: error.localizedDescription, on: peerConn)
+                    return chunksDispatched
                 }
             case .fileDrop:
                 transfer.onAllChunksSent?()
+                clearSlot()
+                transfer.cleanup(completedNormally: true)
+                pumpOutboundLocked(on: peerConn)
             }
-            clearSlot()
-            transfer.cleanup(completedNormally: true)
-            pumpOutboundLocked(on: peerConn)
         }
         return chunksDispatched
     }
@@ -3103,13 +3223,13 @@ public final class LinkManager: @unchecked Sendable {
         return total
     }
 
-    /// F12 fix: Cross-process safe PID-based reclamation — ONLY reclaims `pid-<N>` dirs confirmed dead by kernel `ESRCH`!
-    /// Never age-deletes legacy flat files whose owning process cannot be verified!
+    /// F12 fix: Cross-process safe PID-based reclamation — ONLY reclaims `pid-<N>` **directories** confirmed dead by kernel `ESRCH`!
+    /// Never deletes regular files, symlinks, or legacy flat files whose owning process cannot be verified!
     public static func sweepDeadProcessTempDirectories(in baseDir: URL, currentPID: Int32 = ProcessInfo.processInfo.processIdentifier) {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
             at: baseDir,
-            includingPropertiesForKeys: [.isDirectoryKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: []
         ) else { return }
 
@@ -3117,6 +3237,11 @@ public final class LinkManager: @unchecked Sendable {
             let name = url.lastPathComponent
             if name.hasPrefix("pid-"), let pidVal = Int32(name.dropFirst(4)), pidVal > 0 {
                 if pidVal == currentPID { continue }
+                guard let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                      vals.isDirectory == true,
+                      vals.isSymbolicLink != true else {
+                    continue
+                }
                 // Check liveness via POSIX `kill(pid, 0)`: only reclaim when kernel confirms ESRCH (process dead!)
                 if Darwin.kill(pidVal, 0) != 0 && errno == ESRCH {
                     try? fm.removeItem(at: url)
@@ -3136,7 +3261,7 @@ public final class LinkManager: @unchecked Sendable {
             Self.sweepDeadProcessTempDirectories(in: rxPartBaseDir, currentPID: processID)
             Self.sweepDeadProcessTempDirectories(in: rxReadyBaseDir, currentPID: processID)
             let cutoff = Date().addingTimeInterval(-3600)
-            let ownedSnapshot = readyFilesLock.withLock { activeReadyFilePaths }
+            let ownedSnapshot = Self.processReadyRegistry.snapshot()
             if let ready = try? fm.contentsOfDirectory(at: rxReadyDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
                 for url in ready where url.lastPathComponent.hasPrefix("ready-") && url.pathExtension == "mlar" {
                     if ownedSnapshot.contains(url.standardizedFileURL.path) { continue }

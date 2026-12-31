@@ -57,7 +57,7 @@ All post-handshake frames use **AES-256-GCM**:
 | :--- | :--- | :--- | :--- |
 | `0x01` | `handshakeInit` | Client -> Server | Cleartext ephemeral X25519 + pairing HMAC |
 | `0x02` | `handshakeAccept` | Server -> Client | Cleartext server X25519 + pairing HMAC |
-| `0x03` | `handshakeConfirm` | Client -> Server | Encrypted session key confirmation |
+| `0x03` | `handshakeConfirm` | Bidirectional (C->S initial; S->C reverse on upgrade probe) | Encrypted session key & upgrade transaction confirmation |
 | `0x10` | `ping` | Bidirectional | High-priority RTT probe & keepalive |
 | `0x11` | `pong` | Bidirectional | High-priority RTT echo |
 | `0x20` | `clipOffer` | Sender -> Peer | Clipboard offer (`text` / `richText` / `image` / `files`) |
