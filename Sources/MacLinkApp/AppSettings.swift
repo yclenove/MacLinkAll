@@ -72,7 +72,8 @@ struct AppSettings: Codable, Equatable {
                 pairingCode: code,
                 pinnedInterfaceName: nil,
                 manualPeerHost: "",
-                manualPeerPort: MacLinkConstants.defaultPort
+                manualPeerPort: MacLinkConstants.defaultPort,
+                requireCryptographicPeerIdentity: true
             ),
             clipboard: ClipboardSettings(),
             bleKeepaliveEnabled: true,
@@ -97,13 +98,13 @@ struct AppSettings: Codable, Equatable {
         }
 
         var warning: String? = nil
-        var allowKeychainWrite = true
-        // S1-16 fix: NEVER persist plaintext pairingCode to UserDefaults & NEVER overwrite Keychain on read error!
+        // S1-16 + F15 fix: NEVER persist plaintext pairingCode to UserDefaults, NEVER overwrite Keychain on read error,
+        // and NEVER silently ignore Keychain write failures during startup!
         switch KeychainHelper.loadPairingCode() {
         case .found(let code) where !code.isEmpty:
             loaded.link.pairingCode = code
         case .notFound, .found:
-            if loaded.link.pairingCode.isEmpty {
+            if loaded.link.pairingCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 loaded.link.pairingCode = generatePairingCode()
             }
             let status = KeychainHelper.savePairingCode(loaded.link.pairingCode)
@@ -111,14 +112,15 @@ struct AppSettings: Codable, Equatable {
                 warning = "钥匙串写入受限（OSStatus \(status)），本次仅内存生效，未写入明文配置"
             }
         case .failed(let status):
-            // Fail safe: do NOT generate a random code and do NOT overwrite the existing Keychain item!
-            allowKeychainWrite = false
             loaded.link.pairingCode = ""
             warning = "钥匙串读取失败（OSStatus \(status)），请解锁本机钥匙串后重启或重新输入配对码"
         }
 
+        // F10: Enforce cryptographic peer identity by default in app builds
+        loaded.link.requireCryptographicPeerIdentity = true
         loaded.schemaVersion = currentSchemaVersion
-        _ = loaded.save(persistPairingCodeToKeychain: allowKeychainWrite)
+        // Keychain already saved above if needed; only persist scrubbed non-secret settings to UserDefaults
+        _ = loaded.save(persistPairingCodeToKeychain: false)
         return (loaded, warning)
     }
 

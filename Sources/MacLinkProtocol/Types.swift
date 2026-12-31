@@ -30,7 +30,10 @@ public enum MacLinkConstants {
     public static let maxInboundDiskBytes: UInt64 = 4 * 1024 * 1024 * 1024 + 128 * 1024 * 1024 // 4 GiB + 128 MiB disk inbound
     public static let maxControlQueueCount: Int = 256
     public static let maxControlQueueBytes: Int = 4 * 1024 * 1024 // 4 MiB
+    public static let maxAckPayloadBytes: Int = 16 * 1024 // 16 KiB cap for FileDropAck control frames (F16)
     public static let outboundStallTimeoutSeconds: TimeInterval = 30.0
+    public static let largeLaneMaxStarvationSeconds: TimeInterval = 10.0 // F09: prevent receiver 45s timeout during heavy small-clip traffic
+    public static let smallFramesPerFairLargeChunk: Int = 3
 }
 
 public enum MacLinkError: Error, LocalizedError, Sendable {
@@ -176,17 +179,21 @@ public struct PeerIdentity: Codable, Hashable, Sendable {
     public let deviceName: String
     public let osVersion: String
     public let protocolVersion: UInt16
+    /// F10: Optional 32-byte Ed25519 device identity public key binding `peerID` cryptographically to hardware Keychain identity
+    public let identityPublicKey: Data?
 
     public init(
         peerID: String,
         deviceName: String,
         osVersion: String,
-        protocolVersion: UInt16 = MacLinkConstants.protocolVersion
+        protocolVersion: UInt16 = MacLinkConstants.protocolVersion,
+        identityPublicKey: Data? = nil
     ) {
         self.peerID = peerID
         self.deviceName = deviceName
         self.osVersion = osVersion
         self.protocolVersion = protocolVersion
+        self.identityPublicKey = identityPublicKey
     }
 }
 

@@ -26,20 +26,38 @@ final class MacLinkProtocolTests: XCTestCase {
     }
 
     func testEncryptedHandshakeAndReplayProtection() throws {
-        let a = PeerIdentity(peerID: "a", deviceName: "MacA", osVersion: "15.8")
-        let b = PeerIdentity(peerID: "b", deviceName: "MacB", osVersion: "27.3")
-        XCTAssertThrowsError(try PairingCrypto.makeClientInit(identity: a, pairingCode: ""))
-        XCTAssertThrowsError(try PairingCrypto.makeClientInit(identity: a, pairingCode: "   \n"))
-        let (initMsg, privA) = try PairingCrypto.makeClientInit(identity: a, pairingCode: "PAIR-1234")
-        XCTAssertThrowsError(try PairingCrypto.acceptClientInit(initMsg, serverIdentity: b, pairingCode: "BAD"))
-        XCTAssertThrowsError(try PairingCrypto.acceptClientInit(initMsg, serverIdentity: b, pairingCode: ""))
+        let keyA = PairingCrypto.generateDeviceSigningKey()
+        let keyB = PairingCrypto.generateDeviceSigningKey()
+        let a = PeerIdentity(
+            peerID: PairingCrypto.peerID(fromIdentityPublicKey: keyA.publicKey.rawRepresentation),
+            deviceName: "MacA",
+            osVersion: "15.8",
+            identityPublicKey: keyA.publicKey.rawRepresentation
+        )
+        let b = PeerIdentity(
+            peerID: PairingCrypto.peerID(fromIdentityPublicKey: keyB.publicKey.rawRepresentation),
+            deviceName: "MacB",
+            osVersion: "27.3",
+            identityPublicKey: keyB.publicKey.rawRepresentation
+        )
+        XCTAssertThrowsError(try PairingCrypto.makeClientInit(identity: a, pairingCode: "", signingKey: keyA))
+        XCTAssertThrowsError(try PairingCrypto.makeClientInit(identity: a, pairingCode: "   \n", signingKey: keyA))
+        let (initMsg, privA) = try PairingCrypto.makeClientInit(identity: a, pairingCode: "PAIR-1234", signingKey: keyA)
+        XCTAssertThrowsError(try PairingCrypto.acceptClientInit(initMsg, serverIdentity: b, pairingCode: "BAD", serverSigningKey: keyB, requireCryptographicIdentity: true))
+        XCTAssertThrowsError(try PairingCrypto.acceptClientInit(initMsg, serverIdentity: b, pairingCode: "", serverSigningKey: keyB, requireCryptographicIdentity: true))
 
-        let (acceptMsg, server) = try PairingCrypto.acceptClientInit(initMsg, serverIdentity: b, pairingCode: "PAIR-1234")
+        // Spoofed peerID without matching Ed25519 signature must fail when requireCryptographicIdentity == true (F10)
+        let spoof = PeerIdentity(peerID: "fake-peer", deviceName: "Spoof", osVersion: "15.8")
+        let (spoofInit, _) = try PairingCrypto.makeClientInit(identity: spoof, pairingCode: "PAIR-1234")
+        XCTAssertThrowsError(try PairingCrypto.acceptClientInit(spoofInit, serverIdentity: b, pairingCode: "PAIR-1234", serverSigningKey: keyB, requireCryptographicIdentity: true))
+
+        let (acceptMsg, server) = try PairingCrypto.acceptClientInit(initMsg, serverIdentity: b, pairingCode: "PAIR-1234", serverSigningKey: keyB, requireCryptographicIdentity: true)
         let client = try PairingCrypto.finalizeClient(
             acceptMsg: acceptMsg,
             clientPrivateKey: privA,
             clientNonce: initMsg.clientNonce,
-            pairingCode: "PAIR-1234"
+            pairingCode: "PAIR-1234",
+            requireCryptographicIdentity: true
         )
         let wire = WireFrame(type: .clipOffer, hlc: HLCStamp(timestampMs: 1, counter: 0), payload: Data("ok".utf8))
         let cipher = try client.encrypt(wire)

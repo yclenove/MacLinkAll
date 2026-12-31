@@ -14,8 +14,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="MacLinkAll"
 BUNDLE_ID="dev.maclinkall.app"
-VERSION="0.1.4"
-BUILD_NUM="5"
+VERSION="0.1.5"
+BUILD_NUM="6"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 FINAL_APP="$DIST_DIR/$APP_NAME.app"
 
@@ -51,28 +51,32 @@ LOCK_DIR="$DIST_DIR/.bundle.lock"
 LOCK_ACQUIRED=0
 STAGE_TMP=""
 BACKUP_DIR=""
-SWAPPED_OLD=0
 SWAP_COMMITTED=0
 
 cleanup_on_exit() {
   local rc="${1:-$?}"
   trap - EXIT INT TERM
-  # S1-14 fix: if interrupted or failed between moving old app out and moving new app in, restore old app cleanly!
-  if [[ "$SWAPPED_OLD" -eq 1 && "$SWAP_COMMITTED" -eq 0 && -n "$BACKUP_DIR" && -d "$BACKUP_DIR/$APP_NAME.app" ]]; then
-    if [[ ! -e "$FINAL_APP" ]]; then
-      if mv "$BACKUP_DIR/$APP_NAME.app" "$FINAL_APP"; then
-        echo "[bundle] Restored previous $FINAL_APP after interrupted/failed swap." >&2
-        rm -rf "$BACKUP_DIR"
+  # F11 + S1-14 fix: Decide rollback purely from ACTUAL on-disk state (NEVER delete a non-empty uncommitted backup!)
+  if [[ "$SWAP_COMMITTED" -eq 1 ]]; then
+    if [[ -n "$BACKUP_DIR" ]]; then
+      rm -rf "$BACKUP_DIR"
+    fi
+  elif [[ -n "$BACKUP_DIR" && -d "$BACKUP_DIR" ]]; then
+    if [[ -d "$BACKUP_DIR/$APP_NAME.app" ]]; then
+      if [[ ! -e "$FINAL_APP" ]]; then
+        if mv "$BACKUP_DIR/$APP_NAME.app" "$FINAL_APP"; then
+          echo "[bundle] Restored previous $FINAL_APP after interrupted/failed swap." >&2
+          rmdir "$BACKUP_DIR" 2>/dev/null || true
+        else
+          echo "[bundle] CRITICAL: Rollback failed; previous app preserved at $BACKUP_DIR/$APP_NAME.app" >&2
+        fi
       else
-        echo "[bundle] CRITICAL: Rollback failed; previous app preserved at $BACKUP_DIR/$APP_NAME.app" >&2
+        echo "[bundle] CRITICAL: Both $FINAL_APP and backup exist; backup preserved at $BACKUP_DIR/$APP_NAME.app" >&2
       fi
     else
-      echo "[bundle] CRITICAL: Both $FINAL_APP and backup exist; backup preserved at $BACKUP_DIR/$APP_NAME.app" >&2
+      # Only remove BACKUP_DIR if completely empty (NEVER rm -rf an ambiguous uncommitted backup!)
+      rmdir "$BACKUP_DIR" 2>/dev/null || true
     fi
-  elif [[ "$SWAP_COMMITTED" -eq 1 && -n "$BACKUP_DIR" ]]; then
-    rm -rf "$BACKUP_DIR"
-  elif [[ "$SWAPPED_OLD" -eq 0 && -n "$BACKUP_DIR" ]]; then
-    rm -rf "$BACKUP_DIR"
   fi
   if [[ -n "$STAGE_TMP" ]]; then
     rm -rf "$STAGE_TMP"
@@ -248,11 +252,10 @@ if [[ "$NO_SIGN" -eq 0 ]]; then
   codesign -dv "$APP_BUNDLE" 2>&1 | grep -E "Authority|Identifier|Signature" || true
 fi
 
-# S1-14 fix: unique per-run backup directory (never PID-reused, never deletes prior failed backups) + trap-protected atomic swap
+# F11 + S1-14 fix: unique per-run backup dir + on-disk state-driven rollback (no vulnerable SWAPPED_OLD flag window!)
 BACKUP_DIR="$(mktemp -d "$DIST_DIR/.backup-XXXXXX")"
 if [[ -d "$FINAL_APP" ]]; then
   mv "$FINAL_APP" "$BACKUP_DIR/$APP_NAME.app"
-  SWAPPED_OLD=1
 fi
 if ! mv "$APP_BUNDLE" "$FINAL_APP"; then
   echo "[bundle] ERROR: Failed to move staged app into $FINAL_APP; triggering rollback..." >&2

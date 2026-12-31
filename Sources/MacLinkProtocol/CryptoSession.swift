@@ -10,12 +10,21 @@ public struct HandshakeInitMessage: Codable, Sendable {
     public let ephemeralPublicKey: Data
     public let clientNonce: Data
     public let authTag: Data
+    /// F10: Optional Ed25519 signature over client handshake transcript proving ownership of `identity.identityPublicKey`
+    public let identitySignature: Data?
 
-    public init(identity: PeerIdentity, ephemeralPublicKey: Data, clientNonce: Data, authTag: Data) {
+    public init(
+        identity: PeerIdentity,
+        ephemeralPublicKey: Data,
+        clientNonce: Data,
+        authTag: Data,
+        identitySignature: Data? = nil
+    ) {
         self.identity = identity
         self.ephemeralPublicKey = ephemeralPublicKey
         self.clientNonce = clientNonce
         self.authTag = authTag
+        self.identitySignature = identitySignature
     }
 }
 
@@ -24,12 +33,21 @@ public struct HandshakeAcceptMessage: Codable, Sendable {
     public let ephemeralPublicKey: Data
     public let serverNonce: Data
     public let authTag: Data
+    /// F10: Optional Ed25519 signature over server handshake transcript proving ownership of `identity.identityPublicKey`
+    public let identitySignature: Data?
 
-    public init(identity: PeerIdentity, ephemeralPublicKey: Data, serverNonce: Data, authTag: Data) {
+    public init(
+        identity: PeerIdentity,
+        ephemeralPublicKey: Data,
+        serverNonce: Data,
+        authTag: Data,
+        identitySignature: Data? = nil
+    ) {
         self.identity = identity
         self.ephemeralPublicKey = ephemeralPublicKey
         self.serverNonce = serverNonce
         self.authTag = authTag
+        self.identitySignature = identitySignature
     }
 }
 
@@ -78,9 +96,20 @@ public enum PairingCrypto {
         return Data(bytes)
     }
 
+    /// F10: Derives a stable, unforgeable peerID fingerprint from a 32-byte Ed25519 device identity public key.
+    public static func peerID(fromIdentityPublicKey publicKeyData: Data) -> String {
+        let digest = sha256Hex(publicKeyData)
+        return "pk-\(digest.prefix(24))"
+    }
+
+    public static func generateDeviceSigningKey() -> Curve25519.Signing.PrivateKey {
+        Curve25519.Signing.PrivateKey()
+    }
+
     public static func makeClientInit(
         identity: PeerIdentity,
-        pairingCode: String
+        pairingCode: String,
+        signingKey: Curve25519.Signing.PrivateKey? = nil
     ) throws -> (message: HandshakeInitMessage, privateKey: Curve25519.KeyAgreement.PrivateKey) {
         let pairingKey = try derivePairingKey(from: pairingCode)
         let privateKey = Curve25519.KeyAgreement.PrivateKey()
@@ -93,11 +122,23 @@ public enum PairingCrypto {
             peerID: identity.peerID
         )
         let mac = Data(HMAC<SHA256>.authenticationCode(for: authInput, using: pairingKey))
+
+        var sig: Data? = nil
+        if let signingKey {
+            let pubRaw = signingKey.publicKey.rawRepresentation
+            guard identity.identityPublicKey == pubRaw,
+                  identity.peerID == peerID(fromIdentityPublicKey: pubRaw) else {
+                throw MacLinkError.cryptoFailure("Local identity does not match Ed25519 signing key")
+            }
+            sig = try signingKey.signature(for: authInput)
+        }
+
         let msg = HandshakeInitMessage(
             identity: identity,
             ephemeralPublicKey: publicKeyData,
             clientNonce: clientNonce,
-            authTag: mac
+            authTag: mac,
+            identitySignature: sig
         )
         return (msg, privateKey)
     }
@@ -105,7 +146,9 @@ public enum PairingCrypto {
     public static func acceptClientInit(
         _ clientMsg: HandshakeInitMessage,
         serverIdentity: PeerIdentity,
-        pairingCode: String
+        pairingCode: String,
+        serverSigningKey: Curve25519.Signing.PrivateKey? = nil,
+        requireCryptographicIdentity: Bool = false
     ) throws -> (message: HandshakeAcceptMessage, session: EncryptedSession) {
         guard clientMsg.clientNonce.count == 16,
               clientMsg.ephemeralPublicKey.count == 32 else {
@@ -124,6 +167,14 @@ public enum PairingCrypto {
         ) else {
             throw MacLinkError.authenticationFailed
         }
+
+        // F10: Cryptographically verify Ed25519 device identity & peerID fingerprint binding!
+        try verifyIdentitySignature(
+            identity: clientMsg.identity,
+            signature: clientMsg.identitySignature,
+            transcript: expectedInput,
+            required: requireCryptographicIdentity
+        )
 
         let clientPublicKey: Curve25519.KeyAgreement.PublicKey
         do {
@@ -152,11 +203,22 @@ public enum PairingCrypto {
         )
         let serverTag = Data(HMAC<SHA256>.authenticationCode(for: serverAuthInput, using: pairingKey))
 
+        var serverSig: Data? = nil
+        if let serverSigningKey {
+            let pubRaw = serverSigningKey.publicKey.rawRepresentation
+            guard serverIdentity.identityPublicKey == pubRaw,
+                  serverIdentity.peerID == peerID(fromIdentityPublicKey: pubRaw) else {
+                throw MacLinkError.cryptoFailure("Server identity does not match Ed25519 signing key")
+            }
+            serverSig = try serverSigningKey.signature(for: serverAuthInput)
+        }
+
         let acceptMsg = HandshakeAcceptMessage(
             identity: serverIdentity,
             ephemeralPublicKey: serverPublicData,
             serverNonce: serverNonce,
-            authTag: serverTag
+            authTag: serverTag,
+            identitySignature: serverSig
         )
         let session = EncryptedSession(
             role: .server,
@@ -171,7 +233,8 @@ public enum PairingCrypto {
         acceptMsg: HandshakeAcceptMessage,
         clientPrivateKey: Curve25519.KeyAgreement.PrivateKey,
         clientNonce: Data,
-        pairingCode: String
+        pairingCode: String,
+        requireCryptographicIdentity: Bool = false
     ) throws -> EncryptedSession {
         guard acceptMsg.serverNonce.count == 16,
               acceptMsg.ephemeralPublicKey.count == 32 else {
@@ -191,6 +254,14 @@ public enum PairingCrypto {
         ) else {
             throw MacLinkError.authenticationFailed
         }
+
+        // F10: Cryptographically verify server Ed25519 device identity & peerID fingerprint binding!
+        try verifyIdentitySignature(
+            identity: acceptMsg.identity,
+            signature: acceptMsg.identitySignature,
+            transcript: expectedServerInput,
+            required: requireCryptographicIdentity
+        )
 
         let serverPublicKey: Curve25519.KeyAgreement.PublicKey
         do {
@@ -212,6 +283,34 @@ public enum PairingCrypto {
             receiveKey: s2cKey,
             remoteIdentity: acceptMsg.identity
         )
+    }
+
+    private static func verifyIdentitySignature(
+        identity: PeerIdentity,
+        signature: Data?,
+        transcript: Data,
+        required: Bool
+    ) throws {
+        let hasPub = (identity.identityPublicKey != nil)
+        let hasSig = (signature != nil)
+        if !required && !hasPub && !hasSig {
+            return
+        }
+        guard let pubData = identity.identityPublicKey,
+              let sigData = signature,
+              pubData.count == 32,
+              identity.peerID == peerID(fromIdentityPublicKey: pubData) else {
+            throw MacLinkError.authenticationFailed
+        }
+        let pubKey: Curve25519.Signing.PublicKey
+        do {
+            pubKey = try Curve25519.Signing.PublicKey(rawRepresentation: pubData)
+        } catch {
+            throw MacLinkError.authenticationFailed
+        }
+        guard pubKey.isValidSignature(sigData, for: transcript) else {
+            throw MacLinkError.authenticationFailed
+        }
     }
 
     private static func clientAuthTranscript(publicKey: Data, clientNonce: Data, peerID: String) -> Data {

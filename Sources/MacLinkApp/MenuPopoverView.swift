@@ -440,9 +440,9 @@ struct MenuPopoverView: View {
                                 }
                             )) {
                                 Text("自动择优（雷雳 > 有线 > Wi-Fi，自动回退）").tag("")
-                                ForEach(controller.interfaces) { iface in
-                                    Text("\(iface.tier.chineseLabel) · \(iface.name) (\(iface.isIPv6 ? "IPv6 " : "")\(iface.address))")
-                                        .tag(iface.name)
+                                ForEach(deduplicatedInterfaces, id: \.name) { entry in
+                                    Text("\(entry.tier.chineseLabel) · \(entry.name) (\(entry.addressSummary))")
+                                        .tag(entry.name)
                                 }
                             }
                             .labelsHidden()
@@ -644,6 +644,38 @@ struct MenuPopoverView: View {
             return msg
         case .error(let msg):
             return msg
+        }
+    }
+
+    private var deduplicatedInterfaces: [(name: String, tier: LinkTier, addressSummary: String)] {
+        // F18 fix: group multi-address interfaces (IPv4 + IPv6) under one unique Picker tag per BSD interface name!
+        var grouped: [String: (tier: LinkTier, ipv4: String?, ipv6: String?)] = [:]
+        var order: [String] = []
+        for iface in controller.interfaces {
+            if grouped[iface.name] == nil {
+                order.append(iface.name)
+                grouped[iface.name] = (iface.tier, nil, nil)
+            }
+            if iface.isIPv6 {
+                if grouped[iface.name]?.ipv6 == nil { grouped[iface.name]?.ipv6 = iface.address }
+            } else {
+                if grouped[iface.name]?.ipv4 == nil { grouped[iface.name]?.ipv4 = iface.address }
+            }
+        }
+        return order.compactMap { name in
+            guard let g = grouped[name] else { return nil }
+            let summary: String
+            switch (g.ipv4, g.ipv6) {
+            case (let v4?, _?):
+                summary = "\(v4) + IPv6"
+            case (let v4?, nil):
+                summary = v4
+            case (nil, let v6?):
+                summary = "IPv6 \(v6)"
+            case (nil, nil):
+                summary = name
+            }
+            return (name: name, tier: g.tier, addressSummary: summary)
         }
     }
 
