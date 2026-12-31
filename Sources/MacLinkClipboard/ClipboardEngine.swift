@@ -279,6 +279,8 @@ public final class ClipboardEngine {
     private var debounceTask: Task<Void, Never>?
     private let captureRevisionCounter = AtomicRevision()
     private var commitRevision: UInt64 = 0
+    /// E04 fix: Monotonic counter incremented on `clearHistory()` so in-flight local/remote image tasks never resurrect cleared history
+    private var historyClearRevision: UInt64 = 0
     private var activeProtectedCacheURL: URL?
     private nonisolated let protectedCacheRegistry = ProtectedCacheRegistry()
     private let workQueue = DispatchQueue(label: "com.maclinkall.clipboard.work", qos: .userInitiated)
@@ -380,6 +382,7 @@ public final class ClipboardEngine {
     }
 
     public func clearHistory() {
+        historyClearRevision &+= 1
         history.removeAll()
         onHistoryChanged?(history)
         let imgDir = imageCacheDir
@@ -911,6 +914,7 @@ public final class ClipboardEngine {
         }
 
         let currentSettings = settings
+        let expectedHistoryClearRev = historyClearRevision
         let peerID = localPeerID
         // F02 fix: NEVER re-read a fresh peerID here! Only keep frozen target if connection did not switch away!
         let validatedTargetPeerID: String? = {
@@ -1016,6 +1020,8 @@ public final class ClipboardEngine {
                 )
 
                 var storage: HistoryStorage = .unavailable
+                var inFlightLocalCachedPath: String? = nil
+                let registry = self.protectedCacheRegistry
                 if !isConcealed {
                     if outboundBytes.count <= Self.maxInlineHistoryItemBytes {
                         storage = .inline(outboundBytes)
@@ -1023,14 +1029,23 @@ public final class ClipboardEngine {
                         let cachedURL = imgDir.appendingPathComponent("local-\(offer.transferID.uuidString).\(cacheExt)")
                         try? FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
                         if (try? outboundBytes.write(to: cachedURL, options: .atomic)) != nil {
+                            let stdPath = cachedURL.standardizedFileURL.path
+                            // E04 fix: Hold cross-queue in-flight protection BEFORE prune and across MainActor hop!
+                            registry.addInFlight(stdPath)
+                            inFlightLocalCachedPath = stdPath
                             storage = .cachedFile(cachedURL)
-                            let prot = self.protectedCacheRegistry.allProtectedPaths().union([cachedURL.standardizedFileURL.path])
+                            let prot = registry.allProtectedPaths()
                             Self.pruneDirectory(imgDir, maxItems: 35, protectingPaths: prot)
                         }
                     }
                 }
 
                 Task { @MainActor [weak self] in
+                    defer {
+                        if let inFlightLocalCachedPath {
+                            registry.removeInFlight(inFlightLocalCachedPath)
+                        }
+                    }
                     guard let self,
                           self.settings.syncEnabled,
                           expectedRevision == self.captureRevisionCounter.value else {
@@ -1042,16 +1057,21 @@ public final class ClipboardEngine {
                               self.settings.syncConcealedPasswords,
                               self.concealedPolicy.isAllowed(capturedEpoch: expectedConcealedEpoch) else { return }
                     }
-                    // Q01 fix: Freeze whether this concealed item was actually hidden from history at recordHistory time!
+                    // Q01 + E04 fix: Freeze whether this concealed item was actually hidden from history at recordHistory time,
+                    // AND never resurrect a local cached image into history if `clearHistory()` fired while it was in-flight!
                     let hiddenFromHistoryAtRecord = self.settings.hideConcealedFromHistory
-                    self.recordHistory(
-                        offer: offer,
-                        byteCount: outboundBytes.count,
-                        storage: storage,
-                        storedSHA256: sha,
-                        thumbnailPNG: thumb,
-                        fromRemote: false
-                    )
+                    if expectedHistoryClearRev == self.historyClearRevision {
+                        self.recordHistory(
+                            offer: offer,
+                            byteCount: outboundBytes.count,
+                            storage: storage,
+                            storedSHA256: sha,
+                            thumbnailPNG: thumb,
+                            fromRemote: false
+                        )
+                    } else if case .cachedFile(let url) = storage {
+                        try? FileManager.default.removeItem(at: url)
+                    }
                     if let targetPeerID = validatedTargetPeerID, self.currentActivePeerID() == targetPeerID {
                         let epoch: UInt64? = isConcealed ? expectedConcealedEpoch : nil
                         let payload = OutboundClipboardPayload(offer: offer, source: .inline(outboundBytes), targetPeerID: targetPeerID, capturedConcealedEpoch: epoch)
@@ -1327,6 +1347,7 @@ public final class ClipboardEngine {
         let dualWrite = settings.wechatDualWriteEnabled && !offer.isConcealed
         let imgDir = imageCacheDir
         let isConcealed = offer.isConcealed
+        let expectedHistoryClearRev = historyClearRevision
 
         workQueue.async { [weak self] in
             guard let self else {
@@ -1444,7 +1465,7 @@ public final class ClipboardEngine {
                         self.activeProtectedCacheURL = url
                         registry.setActive(url.standardizedFileURL.path)
                     }
-                    if shouldRecord {
+                    if shouldRecord && expectedHistoryClearRev == self.historyClearRevision {
                         let storage: HistoryStorage
                         if isConcealed {
                             storage = .unavailable

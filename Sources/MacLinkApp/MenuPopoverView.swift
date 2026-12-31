@@ -403,21 +403,22 @@ struct MenuPopoverView: View {
                                 .foregroundStyle(.orange)
                         }
 
-                        if controller.settings.link.legacyIdentityMigrationRequired {
+                        if controller.settings.link.legacyIdentityMigrationRequired || controller.settings.hasLegacyRevokedPeers {
+                            let showLegacyRevokedBanner = controller.settings.hasLegacyRevokedPeers || controller.settings.legacyMigrationReason == .legacyRevokedPeers
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(controller.settings.legacyMigrationReason == .legacyStrictAllowlist
-                                     ? "严格白名单含旧版设备 ID，请选择迁移方式："
-                                     : "检测到旧版设备吊销记录，为防止已撤销设备自动重连已暂锁网络：")
+                                Text(showLegacyRevokedBanner
+                                     ? "检测到旧版设备吊销记录，为防止已撤销设备自动重连已暂锁网络："
+                                     : "严格白名单含旧版设备 ID，请选择迁移方式：")
                                     .font(.caption2)
                                     .foregroundStyle(.orange)
-                                if controller.settings.legacyMigrationReason == .legacyStrictAllowlist {
+                                if !showLegacyRevokedBanner {
                                     HStack(spacing: 6) {
                                         Button("转为默认模式并连接（推荐）") {
                                             controller.completeStrictAllowlistMigrationBySwitchingToDefault()
                                         }
                                         .controlSize(.mini)
                                         Button("清空旧白名单") {
-                                            controller.acknowledgeAndClearLegacyMigration()
+                                            controller.acknowledgeAndClearLegacyMigration(forLegacyRevoked: false)
                                         }
                                         .controlSize(.mini)
                                     }
@@ -428,7 +429,7 @@ struct MenuPopoverView: View {
                                         }
                                         .controlSize(.mini)
                                         Button("忽略旧吊销") {
-                                            controller.acknowledgeAndClearLegacyMigration()
+                                            controller.acknowledgeAndClearLegacyMigration(forLegacyRevoked: true)
                                         }
                                         .controlSize(.mini)
                                     }
@@ -480,6 +481,7 @@ struct MenuPopoverView: View {
                             .foregroundStyle(.red)
                             Spacer()
                             if !controller.settings.link.revokedPeerIDs.isEmpty
+                               && !controller.settings.hasLegacyRevokedPeers
                                && !(controller.settings.link.legacyIdentityMigrationRequired && controller.settings.legacyMigrationReason == .legacyRevokedPeers) {
                                 Button("解除吊销(\(controller.settings.link.revokedPeerIDs.count))") {
                                     controller.clearRevokedPeers()

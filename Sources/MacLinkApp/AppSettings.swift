@@ -18,15 +18,16 @@ struct AppSettings: Codable, Equatable {
     var trustedPeers: [String: String]
     /// N01: Optional persisted reason when upgrading from legacy non-`pk-` revocations or strict allowlist
     var legacyMigrationReason: LegacyMigrationReason?
-    /// N01 fix: Persisted latch set when Keychain pre-migration pairing code was lost/overwritten while legacy revocations
-    /// existed, ensuring subsequent manual saves or app restarts NEVER misinterpret re-entering the old code as a rotation!
-    var legacyRevokedBaselineLost: Bool
 
-    static let currentSchemaVersion = 6
+    var hasLegacyRevokedPeers: Bool {
+        link.revokedPeerIDs.contains { !PairingCrypto.isCryptographicPeerID($0) }
+    }
+
+    static let currentSchemaVersion = 7
     private static let storageKey = "dev.maclinkall.settings.v1"
 
     enum CodingKeys: String, CodingKey {
-        case schemaVersion, localPeerID, link, clipboard, bleKeepaliveEnabled, bleIntervalSeconds, trustedPeers, legacyMigrationReason, legacyRevokedBaselineLost
+        case schemaVersion, localPeerID, link, clipboard, bleKeepaliveEnabled, bleIntervalSeconds, trustedPeers, legacyMigrationReason
     }
 
     init(
@@ -37,8 +38,7 @@ struct AppSettings: Codable, Equatable {
         bleKeepaliveEnabled: Bool,
         bleIntervalSeconds: Double,
         trustedPeers: [String: String] = [:],
-        legacyMigrationReason: LegacyMigrationReason? = nil,
-        legacyRevokedBaselineLost: Bool = false
+        legacyMigrationReason: LegacyMigrationReason? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.localPeerID = localPeerID
@@ -48,7 +48,6 @@ struct AppSettings: Codable, Equatable {
         self.bleIntervalSeconds = bleIntervalSeconds
         self.trustedPeers = trustedPeers
         self.legacyMigrationReason = legacyMigrationReason
-        self.legacyRevokedBaselineLost = legacyRevokedBaselineLost
     }
 
     init(from decoder: Decoder) throws {
@@ -67,14 +66,6 @@ struct AppSettings: Codable, Equatable {
         self.bleIntervalSeconds = (try? c.decode(Double.self, forKey: .bleIntervalSeconds)) ?? 8.0
         self.trustedPeers = (try? c.decode([String: String].self, forKey: .trustedPeers)) ?? [:]
         self.legacyMigrationReason = try? c.decodeIfPresent(LegacyMigrationReason.self, forKey: .legacyMigrationReason)
-        let hasLegacyRevokedInDecoded = self.link.revokedPeerIDs.contains { !PairingCrypto.isCryptographicPeerID($0) }
-        if let decodedLost = try? c.decodeIfPresent(Bool.self, forKey: .legacyRevokedBaselineLost) {
-            self.legacyRevokedBaselineLost = decodedLost
-        } else {
-            // N01 fix: When upgrading from pre-v0.1.8 schemas (< 6) that lacked `legacyRevokedBaselineLost`,
-            // conservatively treat baseline as lost whenever legacy revocations exist (zero impact on default users!).
-            self.legacyRevokedBaselineLost = (ver < 6) && hasLegacyRevokedInDecoded
-        }
         // S1-12 + N08: keep link.trustedPeerIDs synchronized and free of revoked peers
         let combinedTrusted = Set(self.trustedPeers.keys).union(self.link.trustedPeerIDs)
         self.link.trustedPeerIDs = combinedTrusted.subtracting(self.link.revokedPeerIDs)
@@ -111,7 +102,6 @@ struct AppSettings: Codable, Equatable {
     static func load() -> (
         settings: AppSettings,
         keychainWarning: String?,
-        verifiedPreMigrationPairingCode: String?,
         pairingCodeReloadNeeded: Bool
     ) {
         var loaded: AppSettings
@@ -122,32 +112,16 @@ struct AppSettings: Codable, Equatable {
             loaded = defaultSettings()
         }
 
-        let hasLegacyRevoked = loaded.link.revokedPeerIDs.contains { !PairingCrypto.isCryptographicPeerID($0) }
         var warning: String? = nil
-        var verifiedBaseline: String? = nil
         var reloadNeeded = false
 
         // S1-16 + F15 + N01 fix: NEVER persist plaintext pairingCode to UserDefaults, NEVER overwrite Keychain on read error,
-        // and strictly distinguish "verified pre-migration pairing baseline" from Keychain read-failure / missing-item / lost-baseline!
+        // and NEVER derive or trust any pre-migration pairing baseline across Keychain/UserDefaults. Legacy revocations stay locked
+        // until resolved explicitly via dedicated migration / random rotation actions!
         switch KeychainHelper.loadPairingCode() {
         case .found(let rawCode) where !PairingCrypto.normalizedPairingCode(rawCode).isEmpty:
-            let normalized = PairingCrypto.normalizedPairingCode(rawCode)
-            loaded.link.pairingCode = normalized
-            if !hasLegacyRevoked {
-                loaded.legacyRevokedBaselineLost = false
-                verifiedBaseline = normalized
-            } else if !loaded.legacyRevokedBaselineLost {
-                verifiedBaseline = normalized
-            } else {
-                // Baseline was already overwritten/missing/pre-v0.1.8 while legacy revocations existed: NEVER trust current Keychain value as pre-migration baseline!
-                verifiedBaseline = nil
-            }
+            loaded.link.pairingCode = PairingCrypto.normalizedPairingCode(rawCode)
         case .notFound, .empty, .found:
-            if hasLegacyRevoked {
-                // Pre-migration Keychain code missing/empty while legacy revocations exist -> baseline is permanently unverified!
-                loaded.legacyRevokedBaselineLost = true
-                verifiedBaseline = nil
-            }
             if PairingCrypto.normalizedPairingCode(loaded.link.pairingCode).isEmpty {
                 loaded.link.pairingCode = generatePairingCode()
             } else {
@@ -157,14 +131,9 @@ struct AppSettings: Codable, Equatable {
             if status != errSecSuccess {
                 warning = "钥匙串写入受限（OSStatus \(status)），本次仅内存生效，未写入明文配置"
                 reloadNeeded = true
-                verifiedBaseline = nil
-            } else if !hasLegacyRevoked {
-                loaded.legacyRevokedBaselineLost = false
-                verifiedBaseline = loaded.link.pairingCode
             }
         case .failed(let status):
             loaded.link.pairingCode = ""
-            verifiedBaseline = nil
             reloadNeeded = true
             warning = "钥匙串读取失败（OSStatus \(status)），请解锁本机钥匙串后点击「重试读取」或重新输入配对码"
         }
@@ -172,7 +141,7 @@ struct AppSettings: Codable, Equatable {
         // F10 + F08: Enforce cryptographic peer identity unconditionally in protocol v3
         loaded.link.requireCryptographicPeerIdentity = true
 
-        // N01 fix: Evaluate legacy non-`pk-` authorization migration!
+        // N01 fix: Evaluate legacy non-`pk-` authorization migration directly from actual peer sets.
         // Normal default users (no legacy revoked IDs & requireTrustedPeersOnly == false) upgrade silently with ZERO friction!
         let allTrustedIDs = Set(loaded.trustedPeers.keys).union(loaded.link.trustedPeerIDs)
         switch LegacyIdentityMigration.evaluate(
@@ -186,7 +155,6 @@ struct AppSettings: Codable, Equatable {
         case .unlocked(let validTrustedIDs):
             loaded.link.legacyIdentityMigrationRequired = false
             loaded.legacyMigrationReason = nil
-            loaded.legacyRevokedBaselineLost = false
             // Silently prune obsolete non-cryptographic entries for zero-friction normal upgrades
             loaded.trustedPeers = loaded.trustedPeers.filter { validTrustedIDs.contains($0.key) }
             loaded.link.trustedPeerIDs = validTrustedIDs.subtracting(loaded.link.revokedPeerIDs)
@@ -194,17 +162,17 @@ struct AppSettings: Codable, Equatable {
 
         loaded.schemaVersion = currentSchemaVersion
         // Keychain already saved above if needed; only persist scrubbed non-secret settings to UserDefaults
-        _ = loaded.save(persistPairingCodeToKeychain: false)
-        return (loaded, warning, verifiedBaseline, reloadNeeded)
+        if !loaded.saveNonSecretSettings() {
+            let persistMsg = "配置持久化失败（UserDefaults 写入未确认），请检查磁盘空间与权限"
+            warning = warning.map { "\($0)；\(persistMsg)" } ?? persistMsg
+        }
+        return (loaded, warning, reloadNeeded)
     }
 
-    /// Saves non-secret settings to UserDefaults (pairingCode is ALWAYS scrubbed!) and optionally writes pairingCode to Keychain.
+    /// N01 fix: Saves scrubbed non-secret settings to UserDefaults and reports true/false honestly!
+    /// Never removes existing UserDefaults payload if JSON encoding unexpectedly fails.
     @discardableResult
-    func save(persistPairingCodeToKeychain: Bool = true) -> OSStatus {
-        var keychainStatus: OSStatus = errSecSuccess
-        if persistPairingCodeToKeychain && !link.pairingCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            keychainStatus = KeychainHelper.savePairingCode(link.pairingCode)
-        }
+    func saveNonSecretSettings() -> Bool {
         var copy = self
         // S1-16 + N08 fix: unconditionally scrub pairingCode AND keep trusted/revoked sets disjoint!
         copy.link.pairingCode = ""
@@ -213,12 +181,21 @@ struct AppSettings: Codable, Equatable {
         }
         copy.link.trustedPeerIDs = Set(copy.trustedPeers.keys).subtracting(copy.link.revokedPeerIDs)
         copy.schemaVersion = Self.currentSchemaVersion
-        if let data = try? JSONEncoder().encode(copy) {
-            UserDefaults.standard.set(data, forKey: Self.storageKey)
-        } else {
-            // Never leave stale UserDefaults payload behind if encoding unexpectedly fails
-            UserDefaults.standard.removeObject(forKey: Self.storageKey)
+        guard let data = try? JSONEncoder().encode(copy) else {
+            return false
         }
+        UserDefaults.standard.set(data, forKey: Self.storageKey)
+        return UserDefaults.standard.synchronize()
+    }
+
+    /// Convenience wrapper saving pairingCode to Keychain (if requested) and non-secret settings to UserDefaults.
+    @discardableResult
+    func save(persistPairingCodeToKeychain: Bool = true) -> OSStatus {
+        var keychainStatus: OSStatus = errSecSuccess
+        if persistPairingCodeToKeychain && !link.pairingCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            keychainStatus = KeychainHelper.savePairingCode(link.pairingCode)
+        }
+        _ = saveNonSecretSettings()
         return keychainStatus
     }
 }

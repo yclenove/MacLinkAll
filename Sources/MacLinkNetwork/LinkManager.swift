@@ -584,8 +584,17 @@ private final class ActivePeerConnection: @unchecked Sendable {
 
     // Bounded inbound streaming transfers
     var incomingTransfers: [UUID: IncomingStreamingTransfer] = [:]
-    /// E01: Marks a replaced connection kept open briefly on server side to let peer finish reading buffered TCP data
+    /// E01: Marks a replaced connection kept open briefly on server side to finish draining pre-cutoff frames
     var isServerDraining: Bool = false
+    /// E01: Write-side TCP half-close (FIN) sent; forbids any further outbound writes on this connection
+    var localSendEnded: Bool = false
+    /// E01: Peer sent TCP half-close (FIN); guarantees all pre-cutoff inbound bytes have been delivered
+    var remoteSendEnded: Bool = false
+    /// E01: Bounded grace deadline for accepting pre-switch offers arriving on a draining connection before FIN
+    var drainOfferCutoffAt: Date = .distantPast
+    /// J01: Prevents pre-switch queued clipboard / concealed offers on draining connections from resurrecting after pause/disable
+    var rejectClipboardDuringDrain: Bool = false
+    var rejectConcealedDuringDrain: Bool = false
 
     var hasActiveTransfers: Bool {
         activeSmallOutbound != nil || activeLargeOutbound != nil
@@ -874,6 +883,61 @@ public final class LinkManager: @unchecked Sendable {
         queue.sync { drainingReplacedConnections.count }
     }
 
+    /// N05/#10: Read-only per-lane outbound/inbound slot counters.
+    public var laneCountersSnapshotForTesting: (activeSmall: Int, activeLarge: Int, queuedSmall: Int, queuedLarge: Int, deferred: Int, activeInbound: Int) {
+        queue.sync {
+            let activeSmall = activePeer?.activeSmallOutbound != nil ? 1 : 0
+            let activeLarge = activePeer?.activeLargeOutbound != nil ? 1 : 0
+            let queuedSmall = activePeer?.smallOutboundQueue.count ?? 0
+            let queuedLarge = activePeer?.largeOutboundQueue.count ?? 0
+            let activeIn = activePeer?.incomingTransfers.count ?? 0
+            return (activeSmall, activeLarge, queuedSmall, queuedLarge, deferredDuringUpgrade.count, activeIn)
+        }
+    }
+
+    /// J02: Read-only global inbound budget snapshot spanning active, draining, and delivered leases.
+    public var inboundBudgetSnapshotForTesting: (memoryBytes: UInt64, diskBytes: UInt64, totalTransferCount: Int, drainingCount: Int) {
+        queue.sync {
+            let ready = readyDirectoryBytes() ?? 0
+            return (
+                totalGlobalInboundMemoryBytesLocked(),
+                totalGlobalInboundDiskBytesLocked(readyBytes: ready),
+                totalGlobalInboundTransferCountLocked(),
+                drainingReplacedConnections.count
+            )
+        }
+    }
+
+    private func totalGlobalInboundMemoryBytesLocked() -> UInt64 {
+        var total = activeDeliveredInboundMemoryBytes
+        if let active = activePeer {
+            total = saturatingAdd(total, active.totalInboundMemoryBytes())
+        }
+        for conn in drainingReplacedConnections.values {
+            total = saturatingAdd(total, conn.totalInboundMemoryBytes())
+        }
+        return total
+    }
+
+    private func totalGlobalInboundDiskBytesLocked(readyBytes: UInt64) -> UInt64 {
+        var total = readyBytes
+        if let active = activePeer {
+            total = saturatingAdd(total, active.totalInboundDiskBytes())
+        }
+        for conn in drainingReplacedConnections.values {
+            total = saturatingAdd(total, conn.totalInboundDiskBytes())
+        }
+        return total
+    }
+
+    private func totalGlobalInboundTransferCountLocked() -> Int {
+        var count = activePeer?.incomingTransfers.count ?? 0
+        for conn in drainingReplacedConnections.values {
+            count += conn.incomingTransfers.count
+        }
+        return count
+    }
+
     private func registerReadyFileLease(for url: URL) -> PayloadMemoryLease {
         let stdPath = url.standardizedFileURL.path
         Self.processReadyRegistry.insert(stdPath)
@@ -953,6 +1017,18 @@ public final class LinkManager: @unchecked Sendable {
         }
         deferredDuringUpgrade.removeAll { $0.transfer.isClipboard }
 
+        // J01 fix: Also abort all in-flight clipboard transfers on draining connections and block pre-switch offers from resurrecting after resume!
+        for draining in Array(drainingReplacedConnections.values) {
+            draining.rejectClipboardDuringDrain = true
+            let drainingClipIDs = draining.incomingTransfers.compactMap { $0.value.isClipboard ? $0.key : nil }
+            for id in drainingClipIDs {
+                draining.incomingTransfers.removeValue(forKey: id)?.abortAndCleanup()
+            }
+            if draining.remoteSendEnded && draining.incomingTransfers.isEmpty {
+                closeDrainingConnectionLocked(id: draining.id)
+            }
+        }
+
         guard let peer = activePeer else { return }
         var cancelIDs: [UUID] = []
 
@@ -995,6 +1071,18 @@ public final class LinkManager: @unchecked Sendable {
             item.transfer.cleanup(completedNormally: false, failureReason: "已关闭密码跨机同步")
         }
         deferredDuringUpgrade.removeAll { $0.transfer.isConcealed }
+
+        // J01 fix: Also abort concealed inbound transfers on draining connections and block delayed pre-switch concealed offers!
+        for draining in Array(drainingReplacedConnections.values) {
+            draining.rejectConcealedDuringDrain = true
+            let drainingSecIDs = draining.incomingTransfers.compactMap { $0.value.isConcealed ? $0.key : nil }
+            for id in drainingSecIDs {
+                draining.incomingTransfers.removeValue(forKey: id)?.abortAndCleanup()
+            }
+            if draining.remoteSendEnded && draining.incomingTransfers.isEmpty {
+                closeDrainingConnectionLocked(id: draining.id)
+            }
+        }
 
         guard let peer = activePeer else { return }
         var cancelIDs: [UUID] = []
@@ -1102,6 +1190,13 @@ public final class LinkManager: @unchecked Sendable {
                         self.dropConnectionLocked(pending, reason: "设备授权已撤销")
                     }
                 }
+                // J01 fix: Revocation or strict-allowlist hot update MUST immediately close disallowed draining connections!
+                for draining in Array(self.drainingReplacedConnections.values) {
+                    if let remoteID = draining.session?.remoteIdentity.peerID,
+                       !self.isPeerAllowedLocked(peerID: remoteID) {
+                        self.closeDrainingConnectionLocked(id: draining.id)
+                    }
+                }
                 if self.activePeer == nil && self.networkActive {
                     self.authFailedTargetKeys.removeAll()
                     self.failedTargetCooldownUntil.removeAll()
@@ -1159,10 +1254,11 @@ public final class LinkManager: @unchecked Sendable {
             guard !expectedPeerID.isEmpty,
                   let peer = self.activePeer,
                   peer.handshakeCompleted,
+                  !peer.localSendEnded,
                   let remotePeerID = peer.session?.remoteIdentity.peerID,
                   expectedPeerID == remotePeerID else {
                 if case .file(let url, _, true) = source { try? FileManager.default.removeItem(at: url) }
-                onResult?(.rejected("对端未连接或设备已切换"))
+                onResult?(.rejected("对端未连接、链路正在切换或设备已切换"))
                 return
             }
             let effectiveEpoch: UInt64?
@@ -1226,6 +1322,7 @@ public final class LinkManager: @unchecked Sendable {
                   !expectedPeerID.isEmpty,
                   let peer = self.activePeer,
                   peer.handshakeCompleted,
+                  !peer.localSendEnded,
                   let remotePeerID = peer.session?.remoteIdentity.peerID,
                   expectedPeerID == remotePeerID else {
                 if case .file(let url, _, true) = source { try? FileManager.default.removeItem(at: url) }
@@ -1325,20 +1422,40 @@ public final class LinkManager: @unchecked Sendable {
         }
     }
 
-    /// S0-09 + F16: `targetPeerID` is REQUIRED and non-empty; payload length is bounded to `maxAckPayloadBytes`
+    /// S0-09 + F16 + J03: `targetPeerID` is REQUIRED and non-empty; payload length is bounded to `maxAckPayloadBytes`,
+    /// and routing strictly verifies the authenticated peer identity & active authorization!
     public func sendFileDropAck(_ ack: FileDropAckPayload, targetPeerID: String) {
         queue.async { [weak self] in
-            guard let self,
-                  !targetPeerID.isEmpty,
-                  let peer = self.activePeer,
-                  peer.handshakeCompleted,
-                  peer.session?.remoteIdentity.peerID == targetPeerID else { return }
-            self.sendFileDropAckLocked(ack, on: peer)
+            self?.sendFileDropAckLocked(ack, toPeerID: targetPeerID)
         }
     }
 
-    private func sendFileDropAckLocked(_ ack: FileDropAckPayload, on peerConn: ActivePeerConnection) {
-        guard !peerConn.isClosed, peerConn.session != nil else { return }
+    /// J03 fix: Never blindly send an ACK to `activePeer ?? peerConn` across peers or onto a half-closed draining socket!
+    /// Prefers writable `activePeer` authenticated as `expectedPeerID`, falling back to `preferredConnection` ONLY if it is
+    /// still open, writable (`!localSendEnded`), and authenticated as the exact same `expectedPeerID`.
+    private func sendFileDropAckLocked(
+        _ ack: FileDropAckPayload,
+        toPeerID expectedPeerID: String,
+        preferredConnection: ActivePeerConnection? = nil
+    ) {
+        guard !expectedPeerID.isEmpty, isPeerAllowedLocked(peerID: expectedPeerID) else { return }
+        let targetConn: ActivePeerConnection
+        if let active = activePeer,
+           active.handshakeCompleted,
+           !active.isClosed,
+           !active.localSendEnded,
+           active.session?.remoteIdentity.peerID == expectedPeerID {
+            targetConn = active
+        } else if let preferred = preferredConnection,
+                  preferred.handshakeCompleted,
+                  !preferred.isClosed,
+                  !preferred.localSendEnded,
+                  preferred.session?.remoteIdentity.peerID == expectedPeerID {
+            targetConn = preferred
+        } else {
+            return
+        }
+        guard targetConn.session != nil else { return }
         // F16: Bound ACK message fields & encoded size so control queue can never be overwhelmed by an oversized ACK
         let boundedError = ack.errorMessage.map { String($0.prefix(MacLinkConstants.maxAckErrorLength)) }
         let boundedPath = ack.savedPath.map { String($0.prefix(MacLinkConstants.maxAckSavedPathLength)) }
@@ -1350,7 +1467,21 @@ public final class LinkManager: @unchecked Sendable {
         )
         guard let payload = try? JSONEncoder().encode(safeAck),
               payload.count <= MacLinkConstants.maxAckPayloadBytes else { return }
-        enqueueControlFrameLocked(type: .fileDropAck, payload: payload, on: peerConn)
+        enqueueControlFrameLocked(type: .fileDropAck, payload: payload, on: targetConn)
+    }
+
+    private func sendCancelForPeerLocked(transferID: UUID, reason: String, targetPeerID: String, preferredConnection: ActivePeerConnection) {
+        guard !targetPeerID.isEmpty, isPeerAllowedLocked(peerID: targetPeerID) else { return }
+        if let active = activePeer,
+           active.handshakeCompleted,
+           !active.isClosed,
+           !active.localSendEnded,
+           active.session?.remoteIdentity.peerID == targetPeerID {
+            sendCancelControlLocked(transferID: transferID, reason: reason, on: active)
+        } else if !preferredConnection.isClosed && !preferredConnection.localSendEnded,
+                  preferredConnection.session?.remoteIdentity.peerID == targetPeerID {
+            sendCancelControlLocked(transferID: transferID, reason: reason, on: preferredConnection)
+        }
     }
 
     public func sendPeerStatus(_ status: PeerStatusPayload) {
@@ -2033,6 +2164,15 @@ public final class LinkManager: @unchecked Sendable {
                 return
             }
             if isComplete {
+                peerConn.remoteSendEnded = true
+                if drainingReplacedConnections[peerConn.id]?.isServerDraining == true {
+                    // E01 fix: Client sent write-side FIN while Server may still have unACKed pre-switch bytes in flight.
+                    // Abort incomplete inbound transfers, stop reading, and let the bounded drain timer close gracefully
+                    // instead of calling `NWConnection.cancel()` (which emits TCP RST)!
+                    for (_, rx) in peerConn.incomingTransfers { rx.abortAndCleanup() }
+                    peerConn.incomingTransfers.removeAll()
+                    return
+                }
                 self.dropConnectionLocked(peerConn, reason: "对端断开连接")
                 return
             }
@@ -2207,8 +2347,11 @@ public final class LinkManager: @unchecked Sendable {
                 }
                 retireReplacedConnectionForDrainLocked(existing, isServerSide: (peerConn.role == .server))
             } else {
-                // S1-05: NEVER tear down an active transfer on existing connection (for EITHER same peer OR different peer)
-                if existing.hasActiveTransfers {
+                // S1-05 + J03: NEVER tear down an active transfer on existing connection OR switch peers while another peer still drains inbound transfers!
+                let hasDrainingFromOtherPeer = drainingReplacedConnections.values.contains {
+                    $0.session?.remoteIdentity.peerID != newRemote && !$0.incomingTransfers.isEmpty
+                }
+                if existing.hasActiveTransfers || hasDrainingFromOtherPeer {
                     peerConn.cleanupAllTransfers()
                     peerConn.connection.stateUpdateHandler = nil
                     peerConn.connection.viabilityUpdateHandler = nil
@@ -2294,8 +2437,12 @@ public final class LinkManager: @unchecked Sendable {
                 let expectedExistingID: UUID?
                 if let existing, existing.id != peerConn.id {
                     updateInterfaceMetadataLocked(for: peerConn)
-                    // F07: Only accept upgrade if existing is same peer, completely idle, and new link is strictly better!
+                    // F07 + E01: Only accept upgrade if existing is same peer, completely idle (including queued control frames),
+                    // and new link is strictly better!
                     canAcceptUpgrade = (!existing.hasActiveTransfers)
+                        && !existing.controlSendInFlight
+                        && existing.controlSendQueue.isEmpty
+                        && !existing.localSendEnded
                         && (existing.session?.remoteIdentity.peerID == confirm.peerID)
                         && (peerConn.linkTier < existing.linkTier)
                     expectedExistingID = existing.id
@@ -2320,8 +2467,25 @@ public final class LinkManager: @unchecked Sendable {
                 let ackBytes = try JSONEncoder().encode(ackConfirm)
                 let ackFrame = WireFrame(type: .handshakeConfirm, hlc: clock.tick(), payload: ackBytes)
                 let wire = try FrameCodec.encodeWirePacket(body: try session.encrypt(ackFrame))
-                sendRawLocked(wire, on: peerConn, completion: nil)
-                _ = promoteToActivePeerLocked(peerConn, confirmedUpgradeExistingID: expectedExistingID)
+                if let existing, existing.id == expectedExistingID {
+                    // E01 fix: Send TCP write-side half-close (FIN) on old link FIRST so every pre-switch byte submitted
+                    // on `existing` is strictly ordered ahead of `FIN` and NO post-switch write can ever occur on `existing`.
+                    // Wait for `.contentProcessed` on `FIN` before transmitting reverse `handshakeConfirm` on `peerConn`!
+                    sendHalfCloseFINLocked(on: existing) { [weak self, weak peerConn] in
+                        guard let self, let peerConn,
+                              self.isRunning, self.networkActive, !self.isSleeping,
+                              !peerConn.isClosed, self.pendingByID[peerConn.id] != nil,
+                              self.isPeerAllowedLocked(peerID: confirm.peerID) else {
+                            return
+                        }
+                        self.sendRawLocked(wire, on: peerConn, completion: nil)
+                        let currentExistingID = (self.activePeer?.id == expectedExistingID) ? expectedExistingID : nil
+                        _ = self.promoteToActivePeerLocked(peerConn, confirmedUpgradeExistingID: currentExistingID)
+                    }
+                } else {
+                    sendRawLocked(wire, on: peerConn, completion: nil)
+                    _ = promoteToActivePeerLocked(peerConn, confirmedUpgradeExistingID: expectedExistingID)
+                }
                 return
             }
 
@@ -2351,16 +2515,19 @@ public final class LinkManager: @unchecked Sendable {
             return
         }
 
-        // S1-05 + E01: Ignore business frames on non-active connections EXCEPT read-only completion frames
-        // for already-started inbound transfers on a gracefully draining replaced connection!
+        // S1-05 + E01: Ignore business frames on non-active connections EXCEPT pre-FIN drain frames
+        // (and pre-cutoff offers submitted before the peer's write-side FIN!) on a gracefully draining replaced connection.
         let isDraining = (drainingReplacedConnections[peerConn.id] != nil)
         guard activePeer?.id == peerConn.id || isDraining else {
             return
         }
         if isDraining {
+            guard !peerConn.remoteSendEnded else { return }
             switch frame.type {
             case .clipChunk, .clipCommit, .transferCancel:
                 break
+            case .clipOffer, .fileDropOffer:
+                guard Date() < peerConn.drainOfferCutoffAt else { return }
             default:
                 return
             }
@@ -2387,11 +2554,19 @@ public final class LinkManager: @unchecked Sendable {
         case .clipOffer:
             guard let offer = try? JSONDecoder().decode(ClipOfferPayload.self, from: frame.payload),
                   let authedPeerID = peerConn.session?.remoteIdentity.peerID else { return }
+            guard isPeerAllowedLocked(peerID: authedPeerID) else {
+                if isDraining { closeDrainingConnectionLocked(id: peerConn.id) }
+                return
+            }
             guard offer.originPeerID == authedPeerID else { return }
+            if isDraining {
+                guard !peerConn.rejectClipboardDuringDrain else { return }
+                if offer.isConcealed && peerConn.rejectConcealedDuringDrain { return }
+            }
             let capturedEpoch: UInt64?
             if offer.isConcealed {
                 guard offer.kind != .files, let epoch = concealedPolicy.captureIfAllowed() else {
-                    sendCancelControlLocked(transferID: offer.transferID, reason: "concealed_rejected", on: peerConn)
+                    sendCancelForPeerLocked(transferID: offer.transferID, reason: "concealed_rejected", targetPeerID: authedPeerID, preferredConnection: peerConn)
                     return
                 }
                 capturedEpoch = epoch
@@ -2413,22 +2588,22 @@ public final class LinkManager: @unchecked Sendable {
                 limit = MacLinkConstants.maxArchiveWireBytes
                 diskBacked = true
             }
-            guard offer.totalBytes <= limit, peerConn.incomingTransfers.count < 6 else { return }
-            // S1-03 + F06: enforce end-to-end inbound memory budget (active rx + unconsumed delivered leases) & fail-closed disk budget!
+            // J02 fix: Enforce global inbound transfer count & resource budgets across active + draining + delivered leases!
+            guard offer.totalBytes <= limit, totalGlobalInboundTransferCountLocked() < 6 else { return }
             if diskBacked {
                 guard let readyBytes = readyDirectoryBytes() else {
-                    sendCancelControlLocked(transferID: offer.transferID, reason: "disk_budget_unreadable", on: peerConn)
+                    sendCancelForPeerLocked(transferID: offer.transferID, reason: "disk_budget_unreadable", targetPeerID: authedPeerID, preferredConnection: peerConn)
                     return
                 }
-                let usedDisk = saturatingAdd(peerConn.totalInboundDiskBytes(), readyBytes)
+                let usedDisk = totalGlobalInboundDiskBytesLocked(readyBytes: readyBytes)
                 guard saturatingAdd(usedDisk, offer.totalBytes) <= MacLinkConstants.maxInboundDiskBytes else {
-                    sendCancelControlLocked(transferID: offer.transferID, reason: "disk_budget_exceeded", on: peerConn)
+                    sendCancelForPeerLocked(transferID: offer.transferID, reason: "disk_budget_exceeded", targetPeerID: authedPeerID, preferredConnection: peerConn)
                     return
                 }
             } else {
-                let usedMem = saturatingAdd(peerConn.totalInboundMemoryBytes(), activeDeliveredInboundMemoryBytes)
+                let usedMem = totalGlobalInboundMemoryBytesLocked()
                 guard saturatingAdd(usedMem, offer.totalBytes) <= MacLinkConstants.maxInboundMemoryBytes else {
-                    sendCancelControlLocked(transferID: offer.transferID, reason: "memory_budget_exceeded", on: peerConn)
+                    sendCancelForPeerLocked(transferID: offer.transferID, reason: "memory_budget_exceeded", targetPeerID: authedPeerID, preferredConnection: peerConn)
                     return
                 }
             }
@@ -2448,23 +2623,27 @@ public final class LinkManager: @unchecked Sendable {
         case .fileDropOffer:
             guard let offer = try? JSONDecoder().decode(FileDropOfferPayload.self, from: frame.payload),
                   let authedPeerID = peerConn.session?.remoteIdentity.peerID else { return }
+            guard isPeerAllowedLocked(peerID: authedPeerID) else {
+                if isDraining { closeDrainingConnectionLocked(id: peerConn.id) }
+                return
+            }
             guard offer.originPeerID == authedPeerID else {
-                sendFileDropAckLocked(FileDropAckPayload(transferID: offer.transferID, succeeded: false, errorMessage: "发送方身份校验不一致"), on: peerConn)
+                sendFileDropAckLocked(FileDropAckPayload(transferID: offer.transferID, succeeded: false, errorMessage: "发送方身份校验不一致"), toPeerID: authedPeerID, preferredConnection: peerConn)
                 return
             }
             guard peerConn.incomingTransfers[offer.transferID] == nil else {
-                sendFileDropAckLocked(FileDropAckPayload(transferID: offer.transferID, succeeded: false, errorMessage: "重复的传输 ID"), on: peerConn)
+                sendFileDropAckLocked(FileDropAckPayload(transferID: offer.transferID, succeeded: false, errorMessage: "重复的传输 ID"), toPeerID: authedPeerID, preferredConnection: peerConn)
                 return
             }
             guard let readyBytes = readyDirectoryBytes() else {
-                sendFileDropAckLocked(FileDropAckPayload(transferID: offer.transferID, succeeded: false, errorMessage: "无法核验接收缓存目录磁盘预算"), on: peerConn)
+                sendFileDropAckLocked(FileDropAckPayload(transferID: offer.transferID, succeeded: false, errorMessage: "无法核验接收缓存目录磁盘预算"), toPeerID: authedPeerID, preferredConnection: peerConn)
                 return
             }
-            let usedDisk = saturatingAdd(peerConn.totalInboundDiskBytes(), readyBytes)
+            let usedDisk = totalGlobalInboundDiskBytesLocked(readyBytes: readyBytes)
             guard offer.totalBytes <= MacLinkConstants.maxArchiveWireBytes,
-                  peerConn.incomingTransfers.count < 6,
+                  totalGlobalInboundTransferCountLocked() < 6,
                   saturatingAdd(usedDisk, offer.totalBytes) <= MacLinkConstants.maxInboundDiskBytes else {
-                sendFileDropAckLocked(FileDropAckPayload(transferID: offer.transferID, succeeded: false, errorMessage: "文件超过体积限制或接收磁盘预算已满"), on: peerConn)
+                sendFileDropAckLocked(FileDropAckPayload(transferID: offer.transferID, succeeded: false, errorMessage: "文件超过体积限制或接收磁盘预算已满"), toPeerID: authedPeerID, preferredConnection: peerConn)
                 return
             }
             do {
@@ -2479,7 +2658,7 @@ public final class LinkManager: @unchecked Sendable {
                 )
                 peerConn.incomingTransfers[offer.transferID] = rx
             } catch {
-                sendFileDropAckLocked(FileDropAckPayload(transferID: offer.transferID, succeeded: false, errorMessage: error.localizedDescription), on: peerConn)
+                sendFileDropAckLocked(FileDropAckPayload(transferID: offer.transferID, succeeded: false, errorMessage: error.localizedDescription), toPeerID: authedPeerID, preferredConnection: peerConn)
             }
 
         case .clipChunk:
@@ -2494,18 +2673,19 @@ public final class LinkManager: @unchecked Sendable {
                 }
             } catch {
                 peerConn.incomingTransfers.removeValue(forKey: transferID)?.abortAndCleanup()
-                if case .fileDrop(let dropOffer) = rx.kind {
-                    sendFileDropAckLocked(FileDropAckPayload(transferID: dropOffer.transferID, succeeded: false, errorMessage: error.localizedDescription), on: activePeer ?? peerConn)
+                if case .fileDrop(let dropOffer) = rx.kind,
+                   let authedPeerID = peerConn.session?.remoteIdentity.peerID {
+                    sendFileDropAckLocked(FileDropAckPayload(transferID: dropOffer.transferID, succeeded: false, errorMessage: error.localizedDescription), toPeerID: authedPeerID, preferredConnection: peerConn)
                 }
             }
-            if isDraining && !peerConn.isServerDraining && peerConn.incomingTransfers.isEmpty {
+            if isDraining && peerConn.remoteSendEnded && peerConn.incomingTransfers.isEmpty {
                 closeDrainingConnectionLocked(id: peerConn.id)
             }
 
         case .clipCommit:
             guard let commit = try? JSONDecoder().decode(ClipCommitPayload.self, from: frame.payload) else { return }
             finalizeIncomingTransferLocked(transferID: commit.transferID, commitSHA: commit.sha256, on: peerConn)
-            if isDraining && !peerConn.isServerDraining && peerConn.incomingTransfers.isEmpty {
+            if isDraining && peerConn.remoteSendEnded && peerConn.incomingTransfers.isEmpty {
                 closeDrainingConnectionLocked(id: peerConn.id)
             }
 
@@ -2517,7 +2697,7 @@ public final class LinkManager: @unchecked Sendable {
             if let cancel = try? JSONDecoder().decode(TransferCancelPayload.self, from: frame.payload) {
                 if isDraining {
                     peerConn.incomingTransfers.removeValue(forKey: cancel.transferID)?.abortAndCleanup()
-                    if !peerConn.isServerDraining && peerConn.incomingTransfers.isEmpty {
+                    if peerConn.remoteSendEnded && peerConn.incomingTransfers.isEmpty {
                         closeDrainingConnectionLocked(id: peerConn.id)
                     }
                 } else {
@@ -2616,6 +2796,18 @@ public final class LinkManager: @unchecked Sendable {
             peerConn.incomingTransfers.removeValue(forKey: transferID)?.abortAndCleanup()
             return
         }
+        // J01 fix: Re-verify live peer authorization & drain pause flags immediately before delivering ANY finalized payload!
+        guard isPeerAllowedLocked(peerID: authedPeerID) else {
+            peerConn.incomingTransfers.removeValue(forKey: transferID)?.abortAndCleanup()
+            if drainingReplacedConnections[peerConn.id] != nil {
+                closeDrainingConnectionLocked(id: peerConn.id)
+            }
+            return
+        }
+        if drainingReplacedConnections[peerConn.id] != nil && rx.isClipboard && peerConn.rejectClipboardDuringDrain {
+            peerConn.incomingTransfers.removeValue(forKey: transferID)?.abortAndCleanup()
+            return
+        }
         // N06 fix: Re-verify the exact concealed policy epoch captured when the offer arrived!
         if rx.isConcealed {
             guard let epoch = rx.capturedConcealedEpoch, concealedPolicy.isAllowed(capturedEpoch: epoch) else {
@@ -2671,7 +2863,7 @@ public final class LinkManager: @unchecked Sendable {
         } catch {
             peerConn.incomingTransfers.removeValue(forKey: transferID)?.abortAndCleanup()
             if case .fileDrop(let dropOffer) = rx.kind {
-                sendFileDropAckLocked(FileDropAckPayload(transferID: dropOffer.transferID, succeeded: false, errorMessage: error.localizedDescription), on: peerConn)
+                sendFileDropAckLocked(FileDropAckPayload(transferID: dropOffer.transferID, succeeded: false, errorMessage: error.localizedDescription), toPeerID: authedPeerID, preferredConnection: peerConn)
             }
         }
     }
@@ -2695,7 +2887,7 @@ public final class LinkManager: @unchecked Sendable {
         payload: Data,
         on peerConn: ActivePeerConnection
     ) {
-        guard !peerConn.isClosed, peerConn.session != nil else { return }
+        guard !peerConn.isClosed, !peerConn.localSendEnded, peerConn.session != nil else { return }
         guard payload.count <= MacLinkConstants.maxControlQueueBytes else { return }
 
         // F16 fix: loop-evict droppable `.ping`/`.peerStatus` frames until BOTH count & byte budgets hold!
@@ -3028,7 +3220,26 @@ public final class LinkManager: @unchecked Sendable {
         return submitted == true
     }
 
+    private func sendHalfCloseFINLocked(on peerConn: ActivePeerConnection, completion: (@Sendable () -> Void)? = nil) {
+        guard !peerConn.isClosed, !peerConn.localSendEnded else {
+            completion?()
+            return
+        }
+        peerConn.localSendEnded = true
+        let connGen = peerConn.generation
+        peerConn.connection.send(
+            content: nil,
+            contentContext: .finalMessage,
+            isComplete: true,
+            completion: .contentProcessed { [weak self] _ in
+                guard let self, self.generation == connGen else { return }
+                completion?()
+            }
+        )
+    }
+
     private func sendRawLocked(_ wireData: Data, on peerConn: ActivePeerConnection, completion: (@Sendable () -> Void)?) {
+        guard !peerConn.isClosed, !peerConn.localSendEnded else { return }
         let connGen = peerConn.generation
         peerConn.connection.send(content: wireData, completion: .contentProcessed { [weak self, weak peerConn] error in
             guard let self, let peerConn, self.generation == connGen, !peerConn.isClosed else { return }
@@ -3205,7 +3416,10 @@ public final class LinkManager: @unchecked Sendable {
 
     private func retireReplacedConnectionForDrainLocked(_ oldConn: ActivePeerConnection, isServerSide: Bool) {
         oldConn.cleanupOutboundTransfersOnly()
-        if !isServerSide && oldConn.incomingTransfers.isEmpty {
+        // E01 fix: Enforce TCP write-side cutoff (FIN) in BOTH directions once retired so neither peer can emit
+        // post-switch frames on the old link, while keeping the receive direction open to drain pre-FIN messages!
+        sendHalfCloseFINLocked(on: oldConn)
+        if !isServerSide && oldConn.remoteSendEnded && oldConn.incomingTransfers.isEmpty {
             oldConn.cleanupAllTransfers()
             oldConn.connection.stateUpdateHandler = nil
             oldConn.connection.viabilityUpdateHandler = nil
@@ -3217,6 +3431,7 @@ public final class LinkManager: @unchecked Sendable {
             closeDrainingConnectionLocked(id: oldestID)
         }
         oldConn.isServerDraining = isServerSide
+        oldConn.drainOfferCutoffAt = Date().addingTimeInterval(3.0)
         drainingReplacedConnections[oldConn.id] = oldConn
         let drainTimeout: TimeInterval = isServerSide ? 3.0 : 10.0
         let timer = DispatchSource.makeTimerSource(queue: queue)
