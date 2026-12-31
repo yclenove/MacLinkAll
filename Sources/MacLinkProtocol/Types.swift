@@ -341,6 +341,16 @@ public final class ConcealedPolicyState: @unchecked Sendable {
             enabled && epoch == capturedEpoch
         }
     }
+
+    /// H02 fix: Executes a short non-blocking critical section (such as submitting an already-encrypted wire frame to
+    /// NWConnection) strictly serialized against `setEnabled(false)` epoch bumps. Returns `nil` if disallowed or epoch drifted.
+    @discardableResult
+    public func withAllowedLock<T>(capturedEpoch: UInt64, _ body: () -> T) -> T? {
+        lock.withLock {
+            guard enabled, epoch == capturedEpoch else { return nil }
+            return body()
+        }
+    }
 }
 
 public struct HandshakeConfirmPayload: Codable, Sendable {

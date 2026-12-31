@@ -6,6 +6,13 @@ import CryptoKit
 import Darwin
 import Foundation
 
+/// Q04 fix: Returns BOTH the actual atomic published root directory (including `-2`/`-3` suffix on collision)
+/// and the extracted top-level item URLs so callers never report or protect a stale un-suffixed path!
+public struct UnpackedArchiveResult: Sendable {
+    public let publishedDirectory: URL
+    public let topLevelItems: [URL]
+}
+
 /// True disk-backed streaming `MLAR1` directory & file archive.
 /// - Zero whole-file RAM buffers: streams in 256 KiB slices via `FileHandle`
 /// - Separates raw payload budget (default 2 GiB) from archive metadata overhead
@@ -251,12 +258,29 @@ public enum DirectoryArchive {
 
     /// Streams `archiveURL` into a private staging directory on the same volume, verifies SHA-256,
     /// restores directory permissions bottom-up AFTER file writes, and atomically publishes to `destinationRoot`.
+    /// Convenience wrapper returning only the extracted top-level item URLs.
     public static func unpackFromFile(
         archiveURL: URL,
         expectedSHA256: String? = nil,
         to destinationRoot: URL,
         maxPayloadBytes: UInt64 = MacLinkConstants.defaultMaxArchivePayloadBytes
     ) throws -> [URL] {
+        try unpackFromFileWithRoot(
+            archiveURL: archiveURL,
+            expectedSHA256: expectedSHA256,
+            to: destinationRoot,
+            maxPayloadBytes: maxPayloadBytes
+        ).topLevelItems
+    }
+
+    /// H01 + Q04 + F05 + R01: Full FD-anchored streaming unpack returning BOTH the actual published root directory
+    /// (including any `-2`/`-3` collision suffix) and the extracted top-level item URLs.
+    public static func unpackFromFileWithRoot(
+        archiveURL: URL,
+        expectedSHA256: String? = nil,
+        to destinationRoot: URL,
+        maxPayloadBytes: UInt64 = MacLinkConstants.defaultMaxArchivePayloadBytes
+    ) throws -> UnpackedArchiveResult {
         let fm = FileManager.default
         let archiveAttrs = try fm.attributesOfItem(atPath: archiveURL.path)
         let archiveSize = (archiveAttrs[.size] as? NSNumber)?.uint64Value ?? 0
@@ -293,18 +317,6 @@ public enum DirectoryArchive {
         }
         defer { Darwin.close(destParentFD) }
 
-        let stagingName = ".maclink-stage-\(UUID().uuidString)"
-        let stagingDir = canonicalDestParent.appendingPathComponent(stagingName, isDirectory: true)
-        guard Darwin.mkdirat(destParentFD, stagingName, 0o700) == 0 else {
-            throw MacLinkError.ioFailure("Failed to create staging directory (errno \(errno))")
-        }
-        let stagingFD = Darwin.openat(destParentFD, stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard stagingFD >= 0 else {
-            _ = Darwin.unlinkat(destParentFD, stagingName, AT_REMOVEDIR)
-            throw MacLinkError.ioFailure("Failed to open staging directory (errno \(errno))")
-        }
-        defer { Darwin.close(stagingFD) }
-
         struct DirIdentity: Hashable {
             let dev: dev_t
             let ino: ino_t
@@ -321,22 +333,77 @@ public enum DirectoryArchive {
             return DirIdentity(dev: st.st_dev, ino: st.st_ino)
         }
 
-        let stagingRootIdentity = try statIdentity(of: stagingFD, pathLabel: "<staging-root>")
-        var published = false
-        defer {
-            if !published {
-                // Only clean up stagingDir if its on-disk identity still matches what we created (H01)!
-                let checkFD = Darwin.openat(destParentFD, stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-                if checkFD >= 0 {
-                    let matches = (try? statIdentity(of: checkFD, pathLabel: "<staging-root>")) == stagingRootIdentity
-                    Darwin.close(checkFD)
-                    if matches {
-                        try? fm.removeItem(at: stagingDir)
+        /// H01 fix: Pure FD-anchored recursive cleanup (NEVER uses path-based `FileManager.removeItem` on staging dir!).
+        func emptyDirectoryAnchored(dirFD: Int32) {
+            _ = Darwin.fchmod(dirFD, 0o700)
+            let scanFD = Darwin.dup(dirFD)
+            guard scanFD >= 0 else { return }
+            guard let dirPtr = Darwin.fdopendir(scanFD) else {
+                Darwin.close(scanFD)
+                return
+            }
+            defer { Darwin.closedir(dirPtr) }
+            while let entryPtr = Darwin.readdir(dirPtr) {
+                var nameBuf = entryPtr.pointee.d_name
+                let nameBufCap = MemoryLayout.size(ofValue: nameBuf)
+                let entryName = withUnsafePointer(to: &nameBuf) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: nameBufCap) {
+                        String(cString: $0)
                     }
+                }
+                if entryName == "." || entryName == ".." { continue }
+                if Darwin.unlinkat(dirFD, entryName, 0) == 0 {
+                    continue
+                }
+                _ = Darwin.fchmodat(dirFD, entryName, 0o700, AT_SYMLINK_NOFOLLOW)
+                let childFD = Darwin.openat(dirFD, entryName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                if childFD >= 0 {
+                    emptyDirectoryAnchored(dirFD: childFD)
+                    Darwin.close(childFD)
+                    _ = Darwin.unlinkat(dirFD, entryName, AT_REMOVEDIR)
                 }
             }
         }
-        let canonicalStaging = stagingDir.standardizedFileURL
+
+        func removeStagingAnchored(parentFD: Int32, name: String, expectedIdentity: DirIdentity?) {
+            // If we never verified staging root identity (early failure before fstat), ONLY attempt empty-dir rmdir!
+            guard let expected = expectedIdentity else {
+                _ = Darwin.unlinkat(parentFD, name, AT_REMOVEDIR)
+                return
+            }
+            let checkFD = Darwin.openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard checkFD >= 0 else { return }
+            guard (try? statIdentity(of: checkFD, pathLabel: "<staging-root>")) == expected else {
+                Darwin.close(checkFD)
+                return
+            }
+            emptyDirectoryAnchored(dirFD: checkFD)
+            Darwin.close(checkFD)
+            _ = Darwin.unlinkat(parentFD, name, AT_REMOVEDIR)
+        }
+
+        let stagingName = ".maclink-stage-\(UUID().uuidString)"
+        guard Darwin.mkdirat(destParentFD, stagingName, 0o700) == 0 else {
+            throw MacLinkError.ioFailure("Failed to create staging directory (errno \(errno))")
+        }
+        // Register FD-anchored cleanup BEFORE openat/fstat so even early failures never leak a staging directory (H01)!
+        var stagingNeedsCleanup = true
+        var stagingRootIdentityOpt: DirIdentity? = nil
+        defer {
+            if stagingNeedsCleanup {
+                removeStagingAnchored(parentFD: destParentFD, name: stagingName, expectedIdentity: stagingRootIdentityOpt)
+            }
+        }
+
+        let stagingFD = Darwin.openat(destParentFD, stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard stagingFD >= 0 else {
+            throw MacLinkError.ioFailure("Failed to open staging directory (errno \(errno))")
+        }
+        defer { Darwin.close(stagingFD) }
+
+        let stagingRootIdentity = try statIdentity(of: stagingFD, pathLabel: "<staging-root>")
+        stagingRootIdentityOpt = stagingRootIdentity
+        let canonicalStaging = canonicalDestParent.appendingPathComponent(stagingName, isDirectory: true).standardizedFileURL
 
         let inHandle = try FileHandle(forReadingFrom: archiveURL)
         defer { try? inHandle.close() }
@@ -629,33 +696,44 @@ public enum DirectoryArchive {
             }
         }
         try verifyAndRestoreSubtree(parentFD: stagingFD, parentPathBytes: [])
-        guard Darwin.fchmod(stagingFD, 0o755) == 0 else {
-            throw MacLinkError.ioFailure("fchmod failed on staging root (errno \(errno))")
-        }
 
-        // H01 fix: Re-verify staging root identity via `openat(destParentFD)` immediately before atomic non-overwriting `renameatx_np(RENAME_EXCL)`!
-        let verifyRootFD = Darwin.openat(destParentFD, stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-        guard verifyRootFD >= 0 else {
-            throw MacLinkError.unsafeArchivePath("Staging root vanished before publish (errno \(errno))")
-        }
-        let currentRootIdent: DirIdentity
-        do {
-            currentRootIdent = try statIdentity(of: verifyRootFD, pathLabel: "<staging-root>")
-        } catch {
-            Darwin.close(verifyRootFD)
-            throw error
-        }
-        Darwin.close(verifyRootFD)
-        guard currentRootIdent == stagingRootIdentity else {
-            throw MacLinkError.unsafeArchivePath("Staging root identity changed before publish")
-        }
-
+        // H01 fix: Pin `stagingFD` open across the ENTIRE publish loop (kernel cannot reuse its `(dev, ino)`!),
+        // re-verify `stagingName` identity before EVERY `renameatx_np(RENAME_EXCL)` attempt (including EEXIST retries),
+        // AND verify the published `finalName` inode IMMEDIATELY AFTER `renameatx_np` succeeds before relaxing mode to 0o755!
         let baseName = destinationRoot.lastPathComponent
         var finalName = baseName
         var suffix = 2
         while true {
+            let preFD = Darwin.openat(destParentFD, stagingName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard preFD >= 0 else {
+                throw MacLinkError.unsafeArchivePath("Staging root vanished before publish (errno \(errno))")
+            }
+            let preIdent: DirIdentity
+            do {
+                preIdent = try statIdentity(of: preFD, pathLabel: "<staging-root>")
+            } catch {
+                Darwin.close(preFD)
+                throw error
+            }
+            Darwin.close(preFD)
+            guard preIdent == stagingRootIdentity else {
+                throw MacLinkError.unsafeArchivePath("Staging root identity changed before publish")
+            }
+
             if Darwin.renameatx_np(destParentFD, stagingName, destParentFD, finalName, UInt32(RENAME_EXCL)) == 0 {
-                published = true
+                let postFD = Darwin.openat(destParentFD, finalName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                guard postFD >= 0 else {
+                    throw MacLinkError.unsafeArchivePath("Published directory vanished or became symlink immediately after publish (errno \(errno))")
+                }
+                defer { Darwin.close(postFD) }
+                let publishedIdent = try statIdentity(of: postFD, pathLabel: finalName)
+                guard publishedIdent == stagingRootIdentity else {
+                    throw MacLinkError.unsafeArchivePath("Published directory identity mismatch (staging root replaced during publish)")
+                }
+                guard Darwin.fchmod(postFD, 0o755) == 0 else {
+                    throw MacLinkError.ioFailure("fchmod failed on published directory (errno \(errno))")
+                }
+                stagingNeedsCleanup = false
                 break
             }
             if errno == EEXIST {
@@ -667,7 +745,10 @@ public enum DirectoryArchive {
         }
 
         let finalRoot = canonicalDestParent.appendingPathComponent(finalName, isDirectory: true)
-        return topLevelOrder.map { finalRoot.appendingPathComponent($0) }
+        return UnpackedArchiveResult(
+            publishedDirectory: finalRoot,
+            topLevelItems: topLevelOrder.map { finalRoot.appendingPathComponent($0) }
+        )
     }
 
     public static func sha256OfFile(_ fileURL: URL) throws -> String {

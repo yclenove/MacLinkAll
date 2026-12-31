@@ -381,9 +381,11 @@ struct MenuPopoverView: View {
                                 .buttonStyle(.borderedProminent)
                         }
 
-                        if controller.identityPersistenceLocked {
+                        if controller.identityPersistenceLocked || controller.pairingCodeReloadNeeded {
                             HStack(spacing: 6) {
-                                Text("设备身份钥匙串未解锁，网络已锁定")
+                                Text(controller.identityPersistenceLocked
+                                     ? "设备身份钥匙串未解锁，网络已锁定"
+                                     : "钥匙串配对码尚未读取，请解锁钥匙串后重试或输入配对码")
                                     .font(.caption2)
                                     .foregroundStyle(.red)
                                 Spacer()

@@ -712,13 +712,16 @@ public final class ClipboardEngine {
                 guard case .file(let archiveURL, _, _) = payload else { return }
                 let destDir = fDir.appendingPathComponent(offer.transferID.uuidString, isDirectory: true)
                 do {
-                    let extractedURLs = try DirectoryArchive.unpackFromFile(
+                    // Q04 fix: Protect and track the ACTUAL published directory (including `-2`/`-3` collision suffix)!
+                    let unpacked = try DirectoryArchive.unpackFromFileWithRoot(
                         archiveURL: archiveURL,
                         expectedSHA256: offer.sha256,
                         to: destDir,
                         maxPayloadBytes: maxBytes
                     )
-                    Self.pruneDirectory(fDir, maxItems: 16, protectingPath: destDir.standardizedFileURL.path)
+                    let actualDestDir = unpacked.publishedDirectory
+                    let extractedURLs = unpacked.topLevelItems
+                    Self.pruneDirectory(fDir, maxItems: 16, protectingPath: actualDestDir.standardizedFileURL.path)
                     Task { @MainActor [weak self] in
                         guard let self, self.settings.syncEnabled, expectedCommitRev == self.commitRevision else { return }
                         let pb = self.pasteboard
@@ -727,7 +730,7 @@ public final class ClipboardEngine {
                         let wrote = pb.writeObjects(extractedURLs as [NSURL])
                         self.loopGuard.endRemoteWrite(resultingChangeCount: pb.changeCount)
                         if wrote {
-                            self.activeProtectedCacheURL = destDir
+                            self.activeProtectedCacheURL = actualDestDir
                             self.recordHistory(
                                 offer: offer,
                                 byteCount: Int(min(offer.totalBytes, UInt64(Int.max))),
@@ -992,6 +995,8 @@ public final class ClipboardEngine {
                               self.settings.syncConcealedPasswords,
                               self.concealedPolicy.isAllowed(capturedEpoch: expectedConcealedEpoch) else { return }
                     }
+                    // Q01 fix: Freeze whether this concealed item was actually hidden from history at recordHistory time!
+                    let hiddenFromHistoryAtRecord = self.settings.hideConcealedFromHistory
                     self.recordHistory(
                         offer: offer,
                         byteCount: outboundBytes.count,
@@ -1004,9 +1009,9 @@ public final class ClipboardEngine {
                         let epoch: UInt64? = isConcealed ? expectedConcealedEpoch : nil
                         let payload = OutboundClipboardPayload(offer: offer, source: .inline(outboundBytes), targetPeerID: targetPeerID, capturedConcealedEpoch: epoch)
                         self.onOutboundReady?(payload) { [weak self] result in
-                            guard isConcealed else { return }
+                            guard isConcealed, hiddenFromHistoryAtRecord else { return }
                             Task { @MainActor [weak self] in
-                                guard let self, self.settings.hideConcealedFromHistory else { return }
+                                guard let self else { return }
                                 switch result {
                                 case .acceptedForSend: break
                                 case .sentToWire: self.onStatusNotice?("已加密发送密码（历史已隐身）")
@@ -1014,7 +1019,7 @@ public final class ClipboardEngine {
                                 }
                             }
                         }
-                    } else if isConcealed && self.settings.hideConcealedFromHistory {
+                    } else if isConcealed && hiddenFromHistoryAtRecord {
                         self.onStatusNotice?("已复制密码（当前未连接或设备已切换，历史已隐身）")
                     }
                 }
@@ -1074,6 +1079,8 @@ public final class ClipboardEngine {
             summary: hasRich ? "\(preview) [富文本]" : preview
         )
         let storage: HistoryStorage = (!isConcealed && wireData.count <= Self.maxInlineHistoryItemBytes) ? .inline(wireData) : .unavailable
+        // Q01 fix: Freeze whether this concealed item was actually hidden from history at recordHistory time!
+        let hiddenFromHistoryAtRecord = settings.hideConcealedFromHistory
         recordHistory(
             offer: offer,
             byteCount: wireData.count,
@@ -1086,9 +1093,9 @@ public final class ClipboardEngine {
             let epoch: UInt64? = isConcealed ? expectedConcealedEpoch : nil
             let payload = OutboundClipboardPayload(offer: offer, source: .inline(wireData), targetPeerID: targetPeerID, capturedConcealedEpoch: epoch)
             onOutboundReady?(payload) { [weak self] result in
-                guard isConcealed else { return }
+                guard isConcealed, hiddenFromHistoryAtRecord else { return }
                 Task { @MainActor [weak self] in
-                    guard let self, self.settings.hideConcealedFromHistory else { return }
+                    guard let self else { return }
                     switch result {
                     case .acceptedForSend: break
                     case .sentToWire: self.onStatusNotice?("已加密发送密码（历史已隐身）")
@@ -1096,7 +1103,7 @@ public final class ClipboardEngine {
                     }
                 }
             }
-        } else if isConcealed && settings.hideConcealedFromHistory {
+        } else if isConcealed && hiddenFromHistoryAtRecord {
             onStatusNotice?("已复制密码（当前未连接或设备已切换，历史已隐身）")
         }
     }

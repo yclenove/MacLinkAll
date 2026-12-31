@@ -266,6 +266,8 @@ private final class OutboundStreamingTransfer: @unchecked Sendable {
     let capturedConcealedEpoch: UInt64?
     /// S1-08: HLC stamped at enqueue time so an older queued file NEVER gets a newer HLC than interleaved text
     let offerHLC: HLCStamp
+    /// Q03: Enqueue timestamp so queued large transfers waiting behind continuous droppable control frames cannot starve!
+    let enqueuedAt = Date()
 
     var offerSent = false
     var nextChunkToSend: UInt32 = 0
@@ -1110,6 +1112,11 @@ public final class LinkManager: @unchecked Sendable {
         capturedConcealedEpoch: UInt64? = nil,
         onResult: (@Sendable (ClipboardSendResult) -> Void)? = nil
     ) {
+        // H02 fix: Freeze default concealed epoch SYNCHRONOUSLY at call time BEFORE async queue hop!
+        let frozenConcealedEpoch: UInt64? = offer.isConcealed
+            ? (capturedConcealedEpoch ?? concealedPolicy.captureIfAllowed())
+            : nil
+
         queue.async { [weak self] in
             guard let self else {
                 if case .file(let url, _, true) = source { try? FileManager.default.removeItem(at: url) }
@@ -1132,7 +1139,7 @@ public final class LinkManager: @unchecked Sendable {
             }
             let effectiveEpoch: UInt64?
             if offer.isConcealed {
-                guard let epoch = capturedConcealedEpoch ?? self.concealedPolicy.captureIfAllowed(),
+                guard let epoch = frozenConcealedEpoch,
                       self.concealedPolicy.isAllowed(capturedEpoch: epoch) else {
                     if case .file(let url, _, true) = source { try? FileManager.default.removeItem(at: url) }
                     onResult?(.rejected("已关闭密码跨机同步或策略已变更"))
@@ -2137,15 +2144,29 @@ public final class LinkManager: @unchecked Sendable {
             return false
         }
 
+        // F07 fix: Check upgrade-probe lock BEFORE `if let existing = activePeer`!
+        // Even when the replaced old link already hit EOF (`activePeer == nil`), ordinary inbound/outbound
+        // connections MUST NOT hijack `activePeer` while an upgrade probe is awaiting reverse confirmation!
+        if confirmedUpgradeExistingID == nil,
+           let awaitingProbe = activeUpgradeProbeAwaitingConfirmLocked(),
+           awaitingProbe.id != peerConn.id {
+            peerConn.cleanupAllTransfers()
+            peerConn.connection.stateUpdateHandler = nil
+            peerConn.connection.viabilityUpdateHandler = nil
+            peerConn.connection.cancel()
+            return false
+        }
+
         if let existing = activePeer, existing.id != peerConn.id {
             let existingRemote = existing.session?.remoteIdentity.peerID
 
             if let expectedExistingID = confirmedUpgradeExistingID {
-                // F07 fix: server-authoritative upgrade ONLY swaps the exact original connection for the SAME peerID!
-                // Never tears down a different/newer connection if `activePeer` already changed while probe was in flight,
+                // F07 fix: server-authoritative upgrade ONLY swaps the exact original idle connection for the SAME peerID!
+                // Never tears down a different/newer connection OR a newly started transfer on `existing`,
                 // AND always drains this probe's deferred transfers (Gap B)!
                 guard existing.id == expectedExistingID,
-                      existingRemote == newRemote else {
+                      existingRemote == newRemote,
+                      !existing.hasActiveTransfers else {
                     peerConn.cleanupAllTransfers()
                     peerConn.connection.stateUpdateHandler = nil
                     peerConn.connection.viabilityUpdateHandler = nil
@@ -2160,15 +2181,6 @@ public final class LinkManager: @unchecked Sendable {
                 existing.connection.viabilityUpdateHandler = nil
                 existing.connection.cancel()
             } else {
-                // F07 fix: While an upgrade probe is finishing across an old-link EOF (`activePeer == nil`),
-                // prevent ordinary inbound/pending connections from hijacking `activePeer` and discarding deferred transfers!
-                if confirmedUpgradeExistingID == nil && activeUpgradeProbeAwaitingConfirmLocked() != nil {
-                    peerConn.cleanupAllTransfers()
-                    peerConn.connection.stateUpdateHandler = nil
-                    peerConn.connection.viabilityUpdateHandler = nil
-                    peerConn.connection.cancel()
-                    return false
-                }
                 // S1-05: NEVER tear down an active transfer on existing connection (for EITHER same peer OR different peer)
                 if existing.hasActiveTransfers {
                     peerConn.cleanupAllTransfers()
@@ -2675,21 +2687,29 @@ public final class LinkManager: @unchecked Sendable {
     private func pumpOutboundLocked(on peerConn: ActivePeerConnection) {
         guard !peerConn.isClosed, let session = peerConn.session else { return }
 
-        // F09 fix: When an active large stream is genuinely time-starved (>= 10s without wire progress) and only
-        // droppable control frames (`.ping`/`.peerStatus`) are queued with nothing in flight, force 1 fair chunk FIRST
-        // while keeping critical control frames (`.transferCancel`/`.fileDropAck`/`.pong`) strictly preemptive!
+        // F09 + Q03 fix: When an active OR queued large stream is genuinely time-starved (>= 10s without wire progress)
+        // and only droppable control frames (`.ping`/`.peerStatus`) are queued with nothing in flight, promote/force 1 fair
+        // chunk FIRST while keeping critical control frames (`.transferCancel`/`.fileDropAck`/`.pong`) strictly preemptive!
         let now = Date()
         let hasCriticalControlQueued = peerConn.controlSendQueue.contains {
             $0.type == .transferCancel || $0.type == .fileDropAck || $0.type == .pong
         }
-        if !peerConn.controlSendInFlight,
-           !hasCriticalControlQueued,
-           let large = peerConn.activeLargeOutbound,
-           now.timeIntervalSince(large.lastChunkWireSentAt) >= MacLinkConstants.largeLaneMaxStarvationSeconds {
-            let sent = pumpSingleTransferLocked(large, isSmallLane: false, maxChunksThisPass: 1, session: session, on: peerConn, bypassNonCriticalControlCheck: true)
-            if sent > 0 {
-                peerConn.consecutiveSmallChunksSent = 0
-                return
+        if !peerConn.controlSendInFlight, !hasCriticalControlQueued {
+            if peerConn.activeLargeOutbound == nil,
+               let queuedLarge = peerConn.largeOutboundQueue.first,
+               now.timeIntervalSince(queuedLarge.enqueuedAt) >= MacLinkConstants.largeLaneMaxStarvationSeconds {
+                let promoted = peerConn.largeOutboundQueue.removeFirst()
+                promoted.lastProgressAt = now
+                promoted.lastChunkWireSentAt = promoted.enqueuedAt
+                peerConn.activeLargeOutbound = promoted
+            }
+            if let large = peerConn.activeLargeOutbound,
+               now.timeIntervalSince(large.lastChunkWireSentAt) >= MacLinkConstants.largeLaneMaxStarvationSeconds {
+                let sent = pumpSingleTransferLocked(large, isSmallLane: false, maxChunksThisPass: 1, session: session, on: peerConn, bypassNonCriticalControlCheck: true)
+                if sent > 0 {
+                    peerConn.consecutiveSmallChunksSent = 0
+                    return
+                }
             }
         }
 
@@ -2803,12 +2823,8 @@ public final class LinkManager: @unchecked Sendable {
             }
         }
 
-        // Offer frame
+        // Offer frame (H02: encrypt first, then serialize epoch verification + NWConnection.send inside `concealedPolicy.withAllowedLock`!)
         if !transfer.offerSent {
-            transfer.offerSent = true
-            let now = Date()
-            transfer.lastProgressAt = now
-            transfer.lastChunkWireSentAt = now
             do {
                 let offerFrameType: FrameType
                 let offerData: Data
@@ -2822,13 +2838,22 @@ public final class LinkManager: @unchecked Sendable {
                 }
                 let frame = WireFrame(type: offerFrameType, hlc: transfer.offerHLC, payload: offerData)
                 let wire = try FrameCodec.encodeWirePacket(body: try session.encrypt(frame))
-                transfer.inFlightChunks += 1
-                sendRawLocked(wire, on: peerConn) { [weak self, weak peerConn, weak transfer] in
+                let submitted = sendConcealedGuardedWireLocked(wire, transfer: transfer, on: peerConn) { [weak self, weak peerConn, weak transfer] in
                     guard let self, let peerConn, let transfer else { return }
                     transfer.inFlightChunks = max(0, transfer.inFlightChunks - 1)
                     transfer.lastProgressAt = Date()
                     self.pumpOutboundLocked(on: peerConn)
                 }
+                guard submitted else {
+                    clearSlot()
+                    transfer.cleanup(completedNormally: false, failureReason: "密码同步策略已变更")
+                    return 0
+                }
+                let now = Date()
+                transfer.offerSent = true
+                transfer.lastProgressAt = now
+                transfer.lastChunkWireSentAt = now
+                transfer.inFlightChunks += 1
             } catch {
                 clearSlot()
                 transfer.cleanup(completedNormally: false, failureReason: error.localizedDescription)
@@ -2864,16 +2889,24 @@ public final class LinkManager: @unchecked Sendable {
                 let frame = WireFrame(type: .clipChunk, hlc: clock.tick(), payload: chunkPayload)
                 let wire = try FrameCodec.encodeWirePacket(body: try session.encrypt(frame))
 
-                transfer.nextChunkToSend &+= 1
-                transfer.inFlightChunks += 1
-                transfer.lastChunkWireSentAt = Date()
-                chunksDispatched += 1
-                sendRawLocked(wire, on: peerConn) { [weak self, weak peerConn, weak transfer] in
+                // H02 fix: Final epoch check + NWConnection.send execute atomically under `concealedPolicy.withAllowedLock`!
+                let submitted = sendConcealedGuardedWireLocked(wire, transfer: transfer, on: peerConn) { [weak self, weak peerConn, weak transfer] in
                     guard let self, let peerConn, let transfer else { return }
                     transfer.inFlightChunks = max(0, transfer.inFlightChunks - 1)
                     transfer.lastProgressAt = Date()
                     self.pumpOutboundLocked(on: peerConn)
                 }
+                guard submitted else {
+                    let abortedID = transfer.transferID
+                    clearSlot()
+                    transfer.cleanup(completedNormally: false, failureReason: "密码同步策略已变更")
+                    sendCancelControlLocked(transferID: abortedID, reason: "concealed_policy_changed", on: peerConn)
+                    return chunksDispatched
+                }
+                transfer.nextChunkToSend &+= 1
+                transfer.inFlightChunks += 1
+                transfer.lastChunkWireSentAt = Date()
+                chunksDispatched += 1
             } catch {
                 let failedID = transfer.transferID
                 clearSlot()
@@ -2885,24 +2918,15 @@ public final class LinkManager: @unchecked Sendable {
 
         // Commit / finalize
         if transfer.nextChunkToSend >= transfer.totalChunks && transfer.inFlightChunks == 0 && !transfer.commitSent {
-            transfer.commitSent = true
             switch transfer.kind {
             case .clipboard(let offer):
-                if transfer.isConcealed {
-                    guard let epoch = transfer.capturedConcealedEpoch, concealedPolicy.isAllowed(capturedEpoch: epoch) else {
-                        clearSlot()
-                        transfer.cleanup(completedNormally: false, failureReason: "密码同步策略已变更")
-                        sendCancelControlLocked(transferID: offer.transferID, reason: "concealed_policy_changed", on: peerConn)
-                        return chunksDispatched
-                    }
-                }
                 let commit = ClipCommitPayload(transferID: offer.transferID, sha256: offer.sha256)
-                // F21 fix: Never fall through to `completedNormally: true` if commit encoding/encryption fails!
+                // F21 + H02 fix: Encrypt first, then submit commit strictly inside `concealedPolicy.withAllowedLock`!
                 do {
                     let commitBytes = try JSONEncoder().encode(commit)
                     let encBody = try session.encrypt(WireFrame(type: .clipCommit, hlc: transfer.offerHLC, payload: commitBytes))
                     let wire = try FrameCodec.encodeWirePacket(body: encBody)
-                    sendRawLocked(wire, on: peerConn) { [weak self, weak peerConn, weak transfer] in
+                    let submitted = sendConcealedGuardedWireLocked(wire, transfer: transfer, on: peerConn) { [weak self, weak peerConn, weak transfer] in
                         if let transfer {
                             if isSmallLane, peerConn?.activeSmallOutbound === transfer { peerConn?.activeSmallOutbound = nil }
                             if !isSmallLane, peerConn?.activeLargeOutbound === transfer { peerConn?.activeLargeOutbound = nil }
@@ -2910,6 +2934,13 @@ public final class LinkManager: @unchecked Sendable {
                         }
                         if let self, let peerConn { self.pumpOutboundLocked(on: peerConn) }
                     }
+                    guard submitted else {
+                        clearSlot()
+                        transfer.cleanup(completedNormally: false, failureReason: "密码同步策略已变更")
+                        sendCancelControlLocked(transferID: offer.transferID, reason: "concealed_policy_changed", on: peerConn)
+                        return chunksDispatched
+                    }
+                    transfer.commitSent = true
                     return chunksDispatched
                 } catch {
                     clearSlot()
@@ -2918,6 +2949,7 @@ public final class LinkManager: @unchecked Sendable {
                     return chunksDispatched
                 }
             case .fileDrop:
+                transfer.commitSent = true
                 transfer.onAllChunksSent?()
                 clearSlot()
                 transfer.cleanup(completedNormally: true)
@@ -2925,6 +2957,26 @@ public final class LinkManager: @unchecked Sendable {
             }
         }
         return chunksDispatched
+    }
+
+    /// H02 fix: For concealed transfers, serializes final epoch validation and non-blocking `NWConnection.send`
+    /// submission inside `concealedPolicy.withAllowedLock` so `setEnabled(false)` strictly prevents any subsequent wire send.
+    private func sendConcealedGuardedWireLocked(
+        _ wireData: Data,
+        transfer: OutboundStreamingTransfer,
+        on peerConn: ActivePeerConnection,
+        completion: (@Sendable () -> Void)?
+    ) -> Bool {
+        guard transfer.isConcealed else {
+            sendRawLocked(wireData, on: peerConn, completion: completion)
+            return true
+        }
+        guard let epoch = transfer.capturedConcealedEpoch else { return false }
+        let submitted: Bool? = concealedPolicy.withAllowedLock(capturedEpoch: epoch) {
+            self.sendRawLocked(wireData, on: peerConn, completion: completion)
+            return true
+        }
+        return submitted == true
     }
 
     private func sendRawLocked(_ wireData: Data, on peerConn: ActivePeerConnection, completion: (@Sendable () -> Void)?) {
@@ -2987,9 +3039,14 @@ public final class LinkManager: @unchecked Sendable {
             pumpOutboundLocked(on: peerConn)
         }
 
-        // F09 fix: Ensure pending fair slice runs even when no new chunk completion fires!
-        if let large = peerConn.activeLargeOutbound,
-           now.timeIntervalSince(large.lastChunkWireSentAt) >= MacLinkConstants.largeLaneMaxStarvationSeconds {
+        // F09 + Q03 fix: Ensure pending fair slice runs for BOTH active AND >=10s-starved queued large transfers!
+        let activeLargeStarved = peerConn.activeLargeOutbound.map {
+            now.timeIntervalSince($0.lastChunkWireSentAt) >= MacLinkConstants.largeLaneMaxStarvationSeconds
+        } ?? false
+        let queuedLargeStarved = (peerConn.activeLargeOutbound == nil) && (peerConn.largeOutboundQueue.first.map {
+            now.timeIntervalSince($0.enqueuedAt) >= MacLinkConstants.largeLaneMaxStarvationSeconds
+        } ?? false)
+        if activeLargeStarved || queuedLargeStarved {
             pumpOutboundLocked(on: peerConn)
         }
 
