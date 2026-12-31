@@ -3,6 +3,7 @@
 // Licensed under GNU GPL v3.0 (see LICENSE)
 
 import CryptoKit
+import Darwin
 import Foundation
 
 /// True disk-backed streaming `MLAR1` directory & file archive.
@@ -373,10 +374,15 @@ public enum DirectoryArchive {
                 deferredDirPermissions.append((targetURL, mode))
             } else if typeByte == entryTypeFile {
                 try fm.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                guard fm.createFile(atPath: targetURL.path, contents: nil, attributes: [.posixPermissions: 0o644]) else {
-                    throw MacLinkError.ioFailure("Failed to create file \(safePath)")
+                // S0-08 fix: POSIX O_CREAT | O_EXCL | O_NOFOLLOW guarantees APFS kernel prevents ANY Unicode case-folding / NFD / symlink overwrite!
+                let fd = Darwin.open(targetURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+                guard fd >= 0 else {
+                    if errno == EEXIST {
+                        throw MacLinkError.unsafeArchivePath("File system collision on path: \(safePath)")
+                    }
+                    throw MacLinkError.ioFailure("Failed to create file \(safePath) (errno \(errno))")
                 }
-                let outFile = try FileHandle(forWritingTo: targetURL)
+                let outFile = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                 var remaining = dataLen
                 while remaining > 0 {
                     let copied: UInt64 = try autoreleasepool {

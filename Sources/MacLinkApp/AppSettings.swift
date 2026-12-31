@@ -17,7 +17,7 @@ struct AppSettings: Codable, Equatable {
     /// Persistent map of previously paired peerID -> deviceName
     var trustedPeers: [String: String]
 
-    static let currentSchemaVersion = 3
+    static let currentSchemaVersion = 4
     private static let storageKey = "dev.maclinkall.settings.v1"
 
     enum CodingKeys: String, CodingKey {
@@ -49,8 +49,8 @@ struct AppSettings: Codable, Equatable {
         self.localPeerID = (try? c.decode(String.self, forKey: .localPeerID)) ?? UUID().uuidString
         self.link = (try? c.decode(LinkConfig.self, forKey: .link)) ?? LinkConfig()
         var clip = (try? c.decode(ClipboardSettings.self, forKey: .clipboard)) ?? ClipboardSettings()
-        // S1-02 fix: migrate legacy 1024 MiB default up to 2048 MiB when upgrading from v0.1
-        if ver < 2 && clip.maxArchiveMB == 1024 {
+        // S1-02 fix: migrate legacy 1024 MiB default up to 2048 MiB from v0.1 & v0.1.1 (schema < 3)
+        if ver < 3 && clip.maxArchiveMB == 1024 {
             clip.maxArchiveMB = 2048
         }
         self.clipboard = clip
@@ -93,7 +93,8 @@ struct AppSettings: Codable, Equatable {
         }
 
         var warning: String? = nil
-        // S1-16 fix: distinguish Keychain notFound vs real Keychain failure; never scrub legacy code if save fails!
+        var allowKeychainWrite = true
+        // S1-16 fix: NEVER persist plaintext pairingCode to UserDefaults & NEVER overwrite Keychain on read error!
         switch KeychainHelper.loadPairingCode() {
         case .found(let code) where !code.isEmpty:
             loaded.link.pairingCode = code
@@ -103,32 +104,30 @@ struct AppSettings: Codable, Equatable {
             }
             let status = KeychainHelper.savePairingCode(loaded.link.pairingCode)
             if status != errSecSuccess {
-                warning = "钥匙串写入受限（OSStatus \(status)），本次会话暂用内存配对码"
+                warning = "钥匙串写入受限（OSStatus \(status)），本次仅内存生效，未写入明文配置"
             }
         case .failed(let status):
-            warning = "钥匙串读取失败（OSStatus \(status)），请检查本机钥匙串解锁状态"
-            if loaded.link.pairingCode.isEmpty {
-                loaded.link.pairingCode = generatePairingCode()
-            }
+            // Fail safe: do NOT generate a random code and do NOT overwrite the existing Keychain item!
+            allowKeychainWrite = false
+            loaded.link.pairingCode = ""
+            warning = "钥匙串读取失败（OSStatus \(status)），请解锁本机钥匙串后重启或重新输入配对码"
         }
 
         loaded.schemaVersion = currentSchemaVersion
-        _ = loaded.save()
+        _ = loaded.save(persistPairingCodeToKeychain: allowKeychainWrite)
         return (loaded, warning)
     }
 
-    /// Saves non-secret settings to UserDefaults and pairing code to Keychain.
-    /// Returns `errSecSuccess` when Keychain persistence succeeded; preserves legacy fallback if Keychain fails.
+    /// Saves non-secret settings to UserDefaults (pairingCode is ALWAYS scrubbed!) and optionally writes pairingCode to Keychain.
     @discardableResult
-    func save() -> OSStatus {
+    func save(persistPairingCodeToKeychain: Bool = true) -> OSStatus {
         var keychainStatus: OSStatus = errSecSuccess
-        if !link.pairingCode.isEmpty {
+        if persistPairingCodeToKeychain && !link.pairingCode.isEmpty {
             keychainStatus = KeychainHelper.savePairingCode(link.pairingCode)
         }
         var copy = self
-        if keychainStatus == errSecSuccess {
-            copy.link.pairingCode = ""
-        }
+        // S1-16 fix: unconditionally scrub pairingCode before writing UserDefaults JSON!
+        copy.link.pairingCode = ""
         copy.schemaVersion = Self.currentSchemaVersion
         if let data = try? JSONEncoder().encode(copy) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)

@@ -14,8 +14,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="MacLinkAll"
 BUNDLE_ID="dev.maclinkall.app"
-VERSION="0.1.2"
-BUILD_NUM="3"
+VERSION="0.1.3"
+BUILD_NUM="4"
 DIST_DIR="${DIST_DIR:-$ROOT_DIR/dist}"
 FINAL_APP="$DIST_DIR/$APP_NAME.app"
 
@@ -202,18 +202,23 @@ if [[ "$NO_SIGN" -eq 0 ]]; then
   codesign -dv "$APP_BUNDLE" 2>&1 | grep -E "Authority|Identifier|Signature" || true
 fi
 
-# S1-14 fix: safe backup-then-swap rollback so previous working .app is never lost on mv failure!
-BACKUP_APP="$STAGE_TMP/prev-$APP_NAME.app"
+# S1-14 fix: keep backup OUTSIDE $STAGE_TMP so EXIT trap never deletes backup on rollback failure!
+BACKUP_APP="$DIST_DIR/.prev-$APP_NAME-$$.app"
 if [[ -d "$FINAL_APP" ]]; then
+  rm -rf "$BACKUP_APP"
   mv "$FINAL_APP" "$BACKUP_APP"
 fi
 if ! mv "$APP_BUNDLE" "$FINAL_APP"; then
   if [[ -d "$BACKUP_APP" ]]; then
-    mv "$BACKUP_APP" "$FINAL_APP" || true
+    if mv "$BACKUP_APP" "$FINAL_APP"; then
+      echo "[bundle] ERROR: Swap failed; previous $FINAL_APP restored cleanly." >&2
+    else
+      echo "[bundle] CRITICAL: Swap & rollback failed; previous app preserved at $BACKUP_APP" >&2
+    fi
   fi
-  echo "[bundle] ERROR: Failed to replace $FINAL_APP (restored previous bundle)." >&2
   exit 1
 fi
+rm -rf "$BACKUP_APP"
 
 echo "[bundle] Done: $FINAL_APP ($(du -sh "$FINAL_APP" | awk '{print $1}'))"
 file "$FINAL_APP/Contents/MacOS/$APP_NAME"

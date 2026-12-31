@@ -222,6 +222,7 @@ struct MacLinkSelftestMain {
         }
         Thread.sleep(forTimeInterval: 0.4)
         server.stop()
+        try? fm.removeItem(at: unpackRoot)
         print("STREAM_SERVER_DONE")
         Foundation.exit(exitCode)
     }
@@ -476,18 +477,29 @@ struct MacLinkSelftestMain {
             }
             try check(caseBlocked, "Case-colliding archive entries must be rejected (S0-08)")
 
-            // Test S0-07: craft archive declaring UInt64.max dataLen — must throw archiveTooLarge, NEVER crash!
+            // Test S0-07: craft 2-entry archive causing true UInt64 addition carry overflow (100 + UInt64.max - 10)
             var overflow = Data(MacLinkConstants.archiveMagic)
-            var cnt1 = UInt32(1).bigEndian
-            withUnsafeBytes(of: &cnt1) { overflow.append(contentsOf: $0) }
+            var cnt2ov = UInt32(2).bigEndian
+            withUnsafeBytes(of: &cnt2ov) { overflow.append(contentsOf: $0) }
+            // Entry 1: valid 10-byte file
             overflow.append(0)
             var m = UInt16(0o644).bigEndian
             withUnsafeBytes(of: &m) { overflow.append(contentsOf: $0) }
-            let nBytes = Data("boom.bin".utf8)
-            var nLen = UInt32(nBytes.count).bigEndian
-            withUnsafeBytes(of: &nLen) { overflow.append(contentsOf: $0) }
-            overflow.append(nBytes)
-            var huge = UInt64.max.bigEndian
+            let n1 = Data("ok.bin".utf8)
+            var n1Len = UInt32(n1.count).bigEndian
+            withUnsafeBytes(of: &n1Len) { overflow.append(contentsOf: $0) }
+            overflow.append(n1)
+            var d1Len = UInt64(10).bigEndian
+            withUnsafeBytes(of: &d1Len) { overflow.append(contentsOf: $0) }
+            overflow.append(Data(repeating: 0x42, count: 10))
+            // Entry 2: UInt64.max - 5 triggers real UInt64 carry wrap when added to 10!
+            overflow.append(0)
+            withUnsafeBytes(of: &m) { overflow.append(contentsOf: $0) }
+            let n2 = Data("boom.bin".utf8)
+            var n2Len = UInt32(n2.count).bigEndian
+            withUnsafeBytes(of: &n2Len) { overflow.append(contentsOf: $0) }
+            overflow.append(n2)
+            var huge = (UInt64.max - 5).bigEndian
             withUnsafeBytes(of: &huge) { overflow.append(contentsOf: $0) }
             let ovFile = tmp.appendingPathComponent("overflow.mlar")
             try overflow.write(to: ovFile)
@@ -497,7 +509,7 @@ struct MacLinkSelftestMain {
             } catch MacLinkError.archiveTooLarge {
                 overflowBlocked = true
             }
-            try check(overflowBlocked, "UInt64.max entry length must throw archiveTooLarge without crashing (S0-07)")
+            try check(overflowBlocked, "UInt64 addition carry overflow must throw archiveTooLarge without crashing (S0-07)")
         }
 
         // 5. RichTextCodec

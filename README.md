@@ -46,7 +46,7 @@ swift test
 
 ## Protocol Specification
 
-The wire protocol (`MacLinkProtocol v1`) is documented in [docs/PROTOCOL.md](./docs/PROTOCOL.md) and is intentionally language-agnostic, enabling future lightweight companion clients on Windows or Linux without adding cross-language FFI overhead to macOS.
+The wire protocol (`MacLinkProtocol v2`) is documented in [docs/PROTOCOL.md](./docs/PROTOCOL.md) and is intentionally language-agnostic, enabling future lightweight companion clients on Windows or Linux without adding cross-language FFI overhead to macOS.
 
 ## License & Trademark
 

@@ -62,7 +62,7 @@ final class AppController: ObservableObject {
         self.draftPairingCode = loaded.link.pairingCode
         self.draftManualPeerHost = loaded.link.manualPeerHost
 
-        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.2"
+        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.3"
         self.appVersionLabel = "v\(shortVer)"
 
         let deviceName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
@@ -172,10 +172,15 @@ final class AppController: ObservableObject {
         showToast("已仅在本机复制配对码（不会记入历史或发往对端）")
     }
 
+    /// S1-12 fix: forgetting trusted peers rotates pairing code & disconnects so old peer cannot silently reconnect!
     func forgetTrustedPeers() {
         settings.trustedPeers.removeAll()
+        let newCode = AppSettings.generatePairingCode()
+        settings.link.pairingCode = newCode
+        draftPairingCode = newCode
         _ = settings.save()
-        showToast("已清空已记录的信任设备列表")
+        linkManager.updateConfig(settings.link)
+        showToast("已撤销信任设备并轮换新配对码")
     }
 
     func applyDraftManualPeerHost() {
@@ -341,9 +346,17 @@ final class AppController: ObservableObject {
                         }
                     },
                     onAllChunksSent: { [weak self] in
-                        // S1-11 fix: start ACK wait timer ONLY after all chunks finished sending!
                         Task { @MainActor [weak self] in
                             self?.startDropAckTimeout(transferID: transferID, label: names)
+                        }
+                    },
+                    onTransferTerminated: { [weak self] completedNormally in
+                        // S1-11 fix: clear activeDropIDs immediately if connection drops mid-stream before ACK timer starts!
+                        guard !completedNormally else { return }
+                        Task { @MainActor [weak self] in
+                            guard let self, self.activeDropIDs.contains(transferID) else { return }
+                            self.finishDropTracking(transferID: transferID)
+                            self.showToast("直传中断（\(names)）：连接断开或读取失败")
                         }
                     }
                 )
@@ -393,7 +406,7 @@ final class AppController: ObservableObject {
         linkManager.delegate = self
 
         clipboardEngine.onOutboundReady = { [weak self] outbound in
-            self?.linkManager.sendClipboard(offer: outbound.offer, source: outbound.source)
+            self?.linkManager.sendClipboard(offer: outbound.offer, source: outbound.source, expectedPeerID: outbound.targetPeerID)
         }
         clipboardEngine.onHistoryChanged = { [weak self] items in
             self?.history = items
@@ -403,6 +416,12 @@ final class AppController: ObservableObject {
         }
         clipboardEngine.onPauseRequestedCancel = { [weak self] in
             self?.linkManager.cancelPendingClipboardTransfers()
+        }
+        clipboardEngine.onCancelConcealedTransfers = { [weak self] in
+            self?.linkManager.cancelConcealedClipboardTransfers()
+        }
+        clipboardEngine.activeRemotePeerIDProvider = { [weak self] in
+            self?.linkManager.activeConnectionSummary?.peerID
         }
     }
 
@@ -468,7 +487,8 @@ final class AppController: ObservableObject {
                 )
                 let savedPath = extracted.count == 1 ? extracted[0].path : destDir.path
                 self.linkManager.sendFileDropAck(
-                    FileDropAckPayload(transferID: drop.offer.transferID, succeeded: true, savedPath: savedPath)
+                    FileDropAckPayload(transferID: drop.offer.transferID, succeeded: true, savedPath: savedPath),
+                    targetPeerID: drop.offer.originPeerID
                 )
                 let names = drop.offer.topLevelNames.joined(separator: ", ")
                 Task { @MainActor [weak self] in
@@ -480,7 +500,8 @@ final class AppController: ObservableObject {
                         transferID: drop.offer.transferID,
                         succeeded: false,
                         errorMessage: error.localizedDescription
-                    )
+                    ),
+                    targetPeerID: drop.offer.originPeerID
                 )
                 Task { @MainActor [weak self] in
                     self?.showToast("直传文件落盘失败：\(error.localizedDescription)")

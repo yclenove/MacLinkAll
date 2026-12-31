@@ -89,6 +89,9 @@ private final class OutboundStreamingTransfer: @unchecked Sendable {
     let totalChunks: UInt32
     let isLargeStream: Bool
     let isClipboard: Bool
+    let isConcealed: Bool
+    /// S1-08 fix: HLC stamped at enqueue time so an older queued file NEVER gets a newer HLC than interleaved text!
+    let offerHLC: HLCStamp
 
     var offerSent = false
     var nextChunkToSend: UInt32 = 0
@@ -97,22 +100,34 @@ private final class OutboundStreamingTransfer: @unchecked Sendable {
     var fileHandle: FileHandle?
     var lastProgressAt = Date()
     var onAllChunksSent: (@Sendable () -> Void)?
+    var onTransferTerminated: (@Sendable (Bool) -> Void)?
+    private var terminatedNotified = false
 
-    init(kind: Kind, source: TransferSource, onAllChunksSent: (@Sendable () -> Void)? = nil) {
+    init(
+        kind: Kind,
+        source: TransferSource,
+        offerHLC: HLCStamp,
+        onAllChunksSent: (@Sendable () -> Void)? = nil,
+        onTransferTerminated: (@Sendable (Bool) -> Void)? = nil
+    ) {
         self.kind = kind
         self.source = source
+        self.offerHLC = offerHLC
         self.onAllChunksSent = onAllChunksSent
+        self.onTransferTerminated = onTransferTerminated
         switch kind {
         case .clipboard(let offer):
             self.transferID = offer.transferID
             self.totalChunks = max(1, offer.chunkCount)
             self.isLargeStream = (offer.kind == .files) || (source.byteCount > 2 * 1024 * 1024)
             self.isClipboard = true
+            self.isConcealed = offer.isConcealed
         case .fileDrop(let offer):
             self.transferID = offer.transferID
             self.totalChunks = max(1, offer.chunkCount)
             self.isLargeStream = true
             self.isClipboard = false
+            self.isConcealed = false
         }
     }
 
@@ -142,11 +157,15 @@ private final class OutboundStreamingTransfer: @unchecked Sendable {
         }
     }
 
-    func cleanup() {
+    func cleanup(completedNormally: Bool = false) {
         try? fileHandle?.close()
         fileHandle = nil
         if case .file(let url, _, let shouldDelete) = source, shouldDelete {
             try? FileManager.default.removeItem(at: url)
+        }
+        if !terminatedNotified {
+            terminatedNotified = true
+            onTransferTerminated?(completedNormally)
         }
     }
 }
@@ -216,6 +235,10 @@ private final class IncomingStreamingTransfer: @unchecked Sendable {
         guard index == nextChunkIndex else {
             throw MacLinkError.invalidPayload("Out-of-order chunk \(index), expected \(nextChunkIndex)")
         }
+        // S1-03 fix: enforce per-chunk size cap
+        guard data.count <= MacLinkConstants.defaultChunkSize else {
+            throw MacLinkError.frameTooLarge(data.count)
+        }
         let (nextReceived, overflow) = receivedBytes.addingReportingOverflow(UInt64(data.count))
         guard !overflow, nextReceived <= expectedBytes else {
             throw MacLinkError.archiveTooLarge(overflow ? UInt64.max : nextReceived)
@@ -252,11 +275,11 @@ private final class IncomingStreamingTransfer: @unchecked Sendable {
         }
 
         if useDiskBacking, let partURL = tempFileURL {
-            // S1-18 fix: move finalized archive out of .part dir into .ready dir before handing off!
+            // S1-18 fix: unique per-arrival filename so duplicate transferID can NEVER delete a background-unpacking archive!
             let fm = FileManager.default
             try fm.createDirectory(at: readyDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let readyURL = readyDirectory.appendingPathComponent("ready-\(transferID.uuidString).mlar")
-            if fm.fileExists(atPath: readyURL.path) { try? fm.removeItem(at: readyURL) }
+            let uniq = String(UUID().uuidString.prefix(8)).lowercased()
+            let readyURL = readyDirectory.appendingPathComponent("ready-\(transferID.uuidString)-\(uniq).mlar")
             try fm.moveItem(at: partURL, to: readyURL)
             tempFileURL = nil
             return .file(url: readyURL, byteCount: receivedBytes, cleanupAfterSend: true)
@@ -362,7 +385,8 @@ public final class LinkManager: @unchecked Sendable {
     private var pingSequence: UInt64 = 0
     private var isRunning: Bool = false
     private var isSleeping: Bool = false
-    private var hasAuthFailureSticky: Bool = false
+    /// S1-21 fix: per-target auth failure tracking so a stray peer never blocks reconnect to healthy peers!
+    private var authFailedTargetKeys: Set<String> = []
     private var reconnectBackoffIndex: Int = 0
     private let backoffSteps: [TimeInterval] = [0.5, 1.0, 2.0, 4.0, 6.0]
 
@@ -424,6 +448,29 @@ public final class LinkManager: @unchecked Sendable {
         }
     }
 
+    /// S0-03 fix: cancels only queued/in-flight concealed password transfers when user disables password sync!
+    public func cancelConcealedClipboardTransfers() {
+        queue.async { [weak self] in
+            guard let self, let peer = self.activePeer else { return }
+            for item in peer.smallOutboundQueue where item.isConcealed { item.cleanup() }
+            peer.smallOutboundQueue.removeAll { $0.isConcealed }
+            for item in peer.largeOutboundQueue where item.isConcealed { item.cleanup() }
+            peer.largeOutboundQueue.removeAll { $0.isConcealed }
+            if let active = peer.activeSmallOutbound, active.isConcealed {
+                let id = active.transferID
+                peer.activeSmallOutbound = nil
+                active.cleanup()
+                self.sendCancelControlLocked(transferID: id, reason: "concealed_disabled", on: peer)
+            }
+            if let active = peer.activeLargeOutbound, active.isConcealed {
+                let id = active.transferID
+                peer.activeLargeOutbound = nil
+                active.cleanup()
+                self.sendCancelControlLocked(transferID: id, reason: "concealed_disabled", on: peer)
+            }
+        }
+    }
+
     public func handleSystemWillSleep() {
         queue.async { [weak self] in
             guard let self, self.isRunning else { return }
@@ -451,7 +498,7 @@ public final class LinkManager: @unchecked Sendable {
             self.isSleeping = false
             guard self.isRunning else { return }
             self.generation &+= 1
-            self.hasAuthFailureSticky = false
+            self.authFailedTargetKeys.removeAll()
             self.reconnectBackoffIndex = 0
             self.teardownActivePeerLocked()
             self.cancelAllPendingLocked()
@@ -479,7 +526,7 @@ public final class LinkManager: @unchecked Sendable {
     public func reconnectNow() {
         queue.async { [weak self] in
             guard let self, self.isRunning, !self.isSleeping else { return }
-            self.hasAuthFailureSticky = false
+            self.authFailedTargetKeys.removeAll()
             self.reconnectBackoffIndex = 0
             self.cancelAllPendingLocked()
             self.teardownActivePeerLocked()
@@ -487,13 +534,27 @@ public final class LinkManager: @unchecked Sendable {
         }
     }
 
-    public func sendClipboard(offer: ClipOfferPayload, source: TransferSource) {
+    public func sendClipboard(offer: ClipOfferPayload, source: TransferSource, expectedPeerID: String? = nil) {
         queue.async { [weak self] in
-            guard let self, let peer = self.activePeer, peer.handshakeCompleted else {
+            guard let self,
+                  let peer = self.activePeer,
+                  peer.handshakeCompleted,
+                  let remotePeerID = peer.session?.remoteIdentity.peerID else {
                 if case .file(let url, _, true) = source { try? FileManager.default.removeItem(at: url) }
                 return
             }
-            let transfer = OutboundStreamingTransfer(kind: .clipboard(offer), source: source)
+            // S0-09 fix: never deliver clipboard file archive to a different Mac if peer switched mid-pack!
+            if let expectedPeerID, expectedPeerID != remotePeerID {
+                if case .file(let url, _, true) = source { try? FileManager.default.removeItem(at: url) }
+                return
+            }
+            // S1-03 fix: enforce total queued outbound byte budget (4 GiB)
+            let queuedBytes = (peer.smallOutboundQueue + peer.largeOutboundQueue).reduce(UInt64(0)) { $0 + $1.source.byteCount }
+            guard queuedBytes + source.byteCount <= 4 * 1024 * 1024 * 1024 else {
+                if case .file(let url, _, true) = source { try? FileManager.default.removeItem(at: url) }
+                return
+            }
+            let transfer = OutboundStreamingTransfer(kind: .clipboard(offer), source: source, offerHLC: self.clock.tick())
             if transfer.isLargeStream {
                 guard peer.largeOutboundQueue.count < MacLinkConstants.maxQueuedLargeTransfers else {
                     transfer.cleanup()
@@ -501,7 +562,6 @@ public final class LinkManager: @unchecked Sendable {
                 }
                 peer.largeOutboundQueue.append(transfer)
             } else {
-                // Bounded small queue: drop oldest stale small clip if overwhelmed
                 while peer.smallOutboundQueue.count >= MacLinkConstants.maxQueuedSmallTransfers {
                     peer.smallOutboundQueue.removeFirst().cleanup()
                 }
@@ -512,17 +572,18 @@ public final class LinkManager: @unchecked Sendable {
     }
 
     public func sendClipboard(offer: ClipOfferPayload, data: Data) {
-        sendClipboard(offer: offer, source: .inline(data))
+        sendClipboard(offer: offer, source: .inline(data), expectedPeerID: nil)
     }
 
     /// S0-06 + S1-11 fix: verifies `expectedPeerID` matches active connection before queueing,
-    /// and invokes `onAllChunksSent` once all bytes finish transmitting so ACK timeout starts accurately!
+    /// invokes `onAllChunksSent` once bytes finish, and invokes `onTransferTerminated(false)` on mid-transfer abort!
     public func sendFileDrop(
         offer: FileDropOfferPayload,
         source: TransferSource,
         expectedPeerID: String? = nil,
         onQueued: @escaping @Sendable (Bool) -> Void,
-        onAllChunksSent: (@Sendable () -> Void)? = nil
+        onAllChunksSent: (@Sendable () -> Void)? = nil,
+        onTransferTerminated: (@Sendable (Bool) -> Void)? = nil
     ) {
         queue.async { [weak self] in
             guard let self,
@@ -538,7 +599,9 @@ public final class LinkManager: @unchecked Sendable {
                 onQueued(false)
                 return
             }
-            guard peer.largeOutboundQueue.count < MacLinkConstants.maxQueuedLargeTransfers else {
+            let queuedBytes = (peer.smallOutboundQueue + peer.largeOutboundQueue).reduce(UInt64(0)) { $0 + $1.source.byteCount }
+            guard peer.largeOutboundQueue.count < MacLinkConstants.maxQueuedLargeTransfers,
+                  queuedBytes + source.byteCount <= 4 * 1024 * 1024 * 1024 else {
                 if case .file(let url, _, true) = source { try? FileManager.default.removeItem(at: url) }
                 onQueued(false)
                 return
@@ -546,7 +609,9 @@ public final class LinkManager: @unchecked Sendable {
             let transfer = OutboundStreamingTransfer(
                 kind: .fileDrop(offer),
                 source: source,
-                onAllChunksSent: onAllChunksSent
+                offerHLC: self.clock.tick(),
+                onAllChunksSent: onAllChunksSent,
+                onTransferTerminated: onTransferTerminated
             )
             peer.largeOutboundQueue.append(transfer)
             onQueued(true)
@@ -554,10 +619,17 @@ public final class LinkManager: @unchecked Sendable {
         }
     }
 
-    public func sendFileDropAck(_ ack: FileDropAckPayload) {
+    /// S0-09 fix: routes FileDropAck strictly to the original sender peerID so savedPath is NEVER leaked to a different Mac!
+    public func sendFileDropAck(_ ack: FileDropAckPayload, targetPeerID: String? = nil) {
         queue.async { [weak self] in
-            guard let self, let payload = try? JSONEncoder().encode(ack) else { return }
-            self.enqueueControlFrameLocked(type: .fileDropAck, payload: payload)
+            guard let self,
+                  let peer = self.activePeer,
+                  peer.handshakeCompleted,
+                  let payload = try? JSONEncoder().encode(ack) else { return }
+            if let targetPeerID, peer.session?.remoteIdentity.peerID != targetPeerID {
+                return
+            }
+            self.enqueueControlFrameLocked(type: .fileDropAck, payload: payload, on: peer)
         }
     }
 
@@ -574,11 +646,11 @@ public final class LinkManager: @unchecked Sendable {
         guard !isRunning else { return }
         isRunning = true
         isSleeping = false
-        hasAuthFailureSticky = false
+        authFailedTargetKeys.removeAll()
         generation &+= 1
         reconnectBackoffIndex = 0
         if isColdStart {
-            cleanupOrphanedPartFiles()
+            cleanupOrphanedTempFiles()
         }
 
         guard !config.pairingCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -713,7 +785,7 @@ public final class LinkManager: @unchecked Sendable {
                 guard let self, self.isRunning, !self.isSleeping, self.generation == currentGen else { return }
                 switch state {
                 case .ready:
-                    if self.activePeer == nil && !self.hasAuthFailureSticky {
+                    if self.activePeer == nil && self.authFailedTargetKeys.isEmpty {
                         self.notifyState(.listening)
                     }
                 case .failed(let err):
@@ -812,7 +884,7 @@ public final class LinkManager: @unchecked Sendable {
         reconnect.schedule(deadline: .now() + 3.0, repeating: 4.0)
         reconnect.setEventHandler { [weak self] in
             guard let self, self.isRunning, !self.isSleeping, self.generation == currentGen else { return }
-            if self.activePeer == nil && self.pendingByID.isEmpty && !self.hasAuthFailureSticky {
+            if self.activePeer == nil && self.pendingByID.isEmpty {
                 self.attemptOutboundConnectLocked()
             }
         }
@@ -824,7 +896,7 @@ public final class LinkManager: @unchecked Sendable {
         let currentGen = generation
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.isRunning, !self.isSleeping, self.generation == currentGen else { return }
-            if self.activePeer == nil && !self.hasAuthFailureSticky {
+            if self.activePeer == nil {
                 self.attemptOutboundConnectLocked()
             }
         }
@@ -910,7 +982,7 @@ public final class LinkManager: @unchecked Sendable {
         requiredInterfaceName: String?,
         isUpgradeProbe: Bool
     ) {
-        guard !pendingTargetKeys.contains(targetKey) else { return }
+        guard !pendingTargetKeys.contains(targetKey), !authFailedTargetKeys.contains(targetKey) else { return }
         guard let params = makeParametersLocked(requiredInterfaceName: requiredInterfaceName) else { return }
         pendingTargetKeys.insert(targetKey)
 
@@ -969,7 +1041,7 @@ public final class LinkManager: @unchecked Sendable {
                 }
                 self.receiveLoopLocked(peerConn)
             case .waiting(let err):
-                if !peerConn.isUpgradeProbe && self.activePeer == nil && !self.hasAuthFailureSticky {
+                if !peerConn.isUpgradeProbe && self.activePeer == nil && !self.authFailedTargetKeys.contains(peerConn.targetKey) {
                     self.notifyState(.connecting("等待链路就绪 (\(err.localizedDescription))"))
                 }
             case .failed(let err):
@@ -1068,8 +1140,12 @@ public final class LinkManager: @unchecked Sendable {
             }
         } catch let err as MacLinkError {
             if case .authenticationFailed = err {
-                hasAuthFailureSticky = true
-                notifyState(.authFailed("配对码校验失败，请核对两台 Mac 配对码一致"))
+                if !peerConn.targetKey.hasPrefix("inbound:") {
+                    authFailedTargetKeys.insert(peerConn.targetKey)
+                }
+                if activePeer == nil {
+                    notifyState(.authFailed("配对码校验失败，请核对两台 Mac 配对码一致"))
+                }
             }
             dropConnectionLocked(peerConn, reason: err.localizedDescription)
         } catch {
@@ -1143,8 +1219,8 @@ public final class LinkManager: @unchecked Sendable {
            let existingRemote = existing.session?.remoteIdentity.peerID,
            let newRemote = peerConn.session?.remoteIdentity.peerID,
            existingRemote == newRemote {
-            // S1-05 fix: if this is an upgrade probe and active transfers started mid-probe, abort upgrade cleanly!
-            if peerConn.isUpgradeProbe && existing.hasActiveTransfers {
+            // S1-05 fix: BOTH sender and receiver protect in-flight transfers before swapping links!
+            if existing.hasActiveTransfers {
                 peerConn.cleanupAllTransfers()
                 peerConn.connection.stateUpdateHandler = nil
                 peerConn.connection.cancel()
@@ -1178,7 +1254,7 @@ public final class LinkManager: @unchecked Sendable {
             existing.connection.cancel()
         }
 
-        hasAuthFailureSticky = false
+        authFailedTargetKeys.remove(peerConn.targetKey)
         activePeer = peerConn
         reconnectBackoffIndex = 0
         notifyActiveStateLocked(peerConn)
@@ -1429,7 +1505,7 @@ public final class LinkManager: @unchecked Sendable {
                     offerFrameType = .fileDropOffer
                     offerData = try JSONEncoder().encode(offer)
                 }
-                let frame = WireFrame(type: offerFrameType, hlc: clock.tick(), payload: offerData)
+                let frame = WireFrame(type: offerFrameType, hlc: transfer.offerHLC, payload: offerData)
                 let wire = try FrameCodec.encodeWirePacket(body: try session.encrypt(frame))
                 transfer.inFlightChunks += 1
                 sendRawLocked(wire, on: peerConn) { [weak self, weak peerConn, weak transfer] in
@@ -1485,12 +1561,12 @@ public final class LinkManager: @unchecked Sendable {
             case .clipboard(let offer):
                 let commit = ClipCommitPayload(transferID: offer.transferID, sha256: offer.sha256)
                 if let commitBytes = try? JSONEncoder().encode(commit),
-                   let wire = try? FrameCodec.encodeWirePacket(body: try session.encrypt(WireFrame(type: .clipCommit, hlc: clock.tick(), payload: commitBytes))) {
+                   let wire = try? FrameCodec.encodeWirePacket(body: try session.encrypt(WireFrame(type: .clipCommit, hlc: transfer.offerHLC, payload: commitBytes))) {
                     sendRawLocked(wire, on: peerConn) { [weak self, weak peerConn, weak transfer] in
                         if let transfer {
                             if isSmallLane, peerConn?.activeSmallOutbound === transfer { peerConn?.activeSmallOutbound = nil }
                             if !isSmallLane, peerConn?.activeLargeOutbound === transfer { peerConn?.activeLargeOutbound = nil }
-                            transfer.cleanup()
+                            transfer.cleanup(completedNormally: true)
                         }
                         if let self, let peerConn { self.pumpOutboundLocked(on: peerConn) }
                     }
@@ -1500,7 +1576,7 @@ public final class LinkManager: @unchecked Sendable {
                 transfer.onAllChunksSent?()
             }
             clearSlot()
-            transfer.cleanup()
+            transfer.cleanup(completedNormally: true)
             pumpOutboundLocked(on: peerConn)
         }
     }
@@ -1558,17 +1634,17 @@ public final class LinkManager: @unchecked Sendable {
         if activePeer?.id == peerConn.id {
             activePeer = nil
             if isRunning && !isSleeping {
-                if !hasAuthFailureSticky {
+                if authFailedTargetKeys.isEmpty {
                     notifyState(.listening)
-                    let delay = backoffSteps[min(reconnectBackoffIndex, backoffSteps.count - 1)]
-                    reconnectBackoffIndex = min(reconnectBackoffIndex + 1, backoffSteps.count - 1)
-                    scheduleReconnectAttemptLocked(delay: delay)
                 }
+                let delay = backoffSteps[min(reconnectBackoffIndex, backoffSteps.count - 1)]
+                reconnectBackoffIndex = min(reconnectBackoffIndex + 1, backoffSteps.count - 1)
+                scheduleReconnectAttemptLocked(delay: delay)
             } else {
                 notifyState(.idle)
             }
         } else if isRunning && !isSleeping && activePeer == nil && pendingByID.isEmpty {
-            if !hasAuthFailureSticky {
+            if authFailedTargetKeys.isEmpty {
                 notifyState(.listening)
             }
         }
@@ -1595,11 +1671,22 @@ public final class LinkManager: @unchecked Sendable {
         }
     }
 
-    private func cleanupOrphanedPartFiles() {
+    private func cleanupOrphanedTempFiles() {
         let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(at: rxPartDir, includingPropertiesForKeys: nil) else { return }
-        for url in entries where url.pathExtension == "part" {
-            try? fm.removeItem(at: url)
+        if let parts = try? fm.contentsOfDirectory(at: rxPartDir, includingPropertiesForKeys: nil) {
+            for url in parts where url.pathExtension == "part" {
+                try? fm.removeItem(at: url)
+            }
+        }
+        // S1-18 fix: sweep orphaned IncomingReady archives left over after crashes (>1 hour old)
+        let cutoff = Date().addingTimeInterval(-3600)
+        if let ready = try? fm.contentsOfDirectory(at: rxReadyDir, includingPropertiesForKeys: [.contentModificationDateKey]) {
+            for url in ready {
+                let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if mtime < cutoff {
+                    try? fm.removeItem(at: url)
+                }
+            }
         }
     }
 

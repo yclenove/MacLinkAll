@@ -131,6 +131,13 @@ public enum ClipboardAccessState: Equatable, Sendable {
 public struct OutboundClipboardPayload: Sendable {
     public let offer: ClipOfferPayload
     public let source: TransferSource
+    public let targetPeerID: String?
+
+    public init(offer: ClipOfferPayload, source: TransferSource, targetPeerID: String? = nil) {
+        self.offer = offer
+        self.source = source
+        self.targetPeerID = targetPeerID
+    }
 }
 
 @MainActor
@@ -152,6 +159,12 @@ public final class ClipboardEngine {
             if oldValue.syncEnabled != settings.syncEnabled {
                 handleSyncToggle(enabled: settings.syncEnabled)
             }
+            // S0-03 fix: disabling concealed password sync immediately invalidates in-flight concealed work & cancels queued concealed transfers!
+            if oldValue.syncConcealedPasswords && !settings.syncConcealedPasswords {
+                captureRevision &+= 1
+                commitRevision &+= 1
+                onCancelConcealedTransfers?()
+            }
         }
     }
     public private(set) var history: [ClipboardHistoryItem] = []
@@ -160,6 +173,8 @@ public final class ClipboardEngine {
     public var onHistoryChanged: (([ClipboardHistoryItem]) -> Void)?
     public var onStatusNotice: ((String) -> Void)?
     public var onPauseRequestedCancel: (() -> Void)?
+    public var onCancelConcealedTransfers: (() -> Void)?
+    public var activeRemotePeerIDProvider: (() -> String?)?
 
     private let localPeerID: String
     private let loopGuard: LoopGuard
@@ -328,16 +343,18 @@ public final class ClipboardEngine {
         case .cachedFile(let fileURL):
             workQueue.async { [weak self] in
                 guard let self else { return }
+                // S0-04 fix: verify cached file SHA-256 matches original recorded digest BEFORE touching pasteboard!
                 guard let imgData = try? Data(contentsOf: fileURL),
                       !imgData.isEmpty,
-                      ImageTranscoder.inspectMetadata(imgData) != nil else {
+                      ImageTranscoder.inspectMetadata(imgData) != nil,
+                      PairingCrypto.sha256Hex(imgData).lowercased() == item.sha256.lowercased() else {
                     Task { @MainActor [weak self] in
                         self?.markHistoryUnavailable(id: item.id)
-                        self?.onStatusNotice?("缓存图片已失效或损坏，无法回放")
+                        self?.onStatusNotice?("缓存图片已失效或损坏（SHA-256 不一致），已跳过回放")
                     }
                     return
                 }
-                let sha = PairingCrypto.sha256Hex(imgData)
+                let sha = item.sha256
                 let offer = ClipOfferPayload(
                     transferID: UUID(),
                     originPeerID: peerID,
@@ -591,9 +608,10 @@ public final class ClipboardEngine {
             .map { ($0 as NSURL).filePathURL ?? $0 }
 
         let isFinderNativeFileCopy = !fileURLs.isEmpty && isLikelyFinderFileCopy(items: items, fileURLs: fileURLs)
+        // S1-10 fix: verify primary image item's file URL matches the exact resolved `fileURLs[0]`!
         let isWeChatHybridImage = (imagePayload != nil)
             && (fileURLs.count == 1)
-            && (primaryItemFileURL != nil)
+            && (primaryItemFileURL?.standardizedFileURL == fileURLs[0].standardizedFileURL)
             && !isFinderNativeFileCopy
             && isImageFileURL(fileURLs[0])
 
@@ -664,7 +682,10 @@ public final class ClipboardEngine {
                 }
 
                 Task { @MainActor [weak self] in
-                    guard let self, self.settings.syncEnabled, expectedRevision == self.captureRevision else { return }
+                    guard let self,
+                          self.settings.syncEnabled,
+                          (!isConcealed || self.settings.syncConcealedPasswords),
+                          expectedRevision == self.captureRevision else { return }
                     self.recordHistory(offer: offer, byteCount: outboundBytes.count, storage: storage, thumbnailPNG: thumb, fromRemote: false)
                     self.onOutboundReady?(OutboundClipboardPayload(offer: offer, source: .inline(outboundBytes)))
                 }
@@ -681,6 +702,8 @@ public final class ClipboardEngine {
             let outDir = stagingArchiveDir
             let maxPayloadBytes = UInt64(currentSettings.maxArchiveMB) * 1024 * 1024
             let transferID = UUID()
+            // S0-09 fix: bind target peerID BEFORE background packing starts!
+            let boundPeerID = activeRemotePeerIDProvider?()
 
             workQueue.async { [weak self] in
                 guard let self else { return }
@@ -723,7 +746,7 @@ public final class ClipboardEngine {
                             thumbnailPNG: nil,
                             fromRemote: false
                         )
-                        self.onOutboundReady?(OutboundClipboardPayload(offer: offer, source: source))
+                        self.onOutboundReady?(OutboundClipboardPayload(offer: offer, source: source, targetPeerID: boundPeerID))
                     }
                 } catch {
                     try? FileManager.default.removeItem(at: archiveURL)
