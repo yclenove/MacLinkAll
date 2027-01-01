@@ -107,10 +107,14 @@ if [[ -n "$ARM64_BIN" && -n "$X64_BIN" ]]; then
   echo "[bundle] Merging universal binary via lipo..."
   lipo -create -output "$APP_BUNDLE/Contents/MacOS/$APP_NAME" "$ARM64_BIN" "$X64_BIN"
 elif [[ "$UNIVERSAL_BUILD" -eq 1 ]]; then
-  echo "[bundle] Building Universal (arm64 + x86_64) release binary with SwiftPM..."
-  (cd "$ROOT_DIR" && swift build -c release --arch arm64 --arch x86_64 --product "$APP_NAME")
-  BIN_PATH="$(cd "$ROOT_DIR" && swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/$APP_NAME"
-  cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+  echo "[bundle] Building Universal (arm64 + x86_64) release binaries separately with SwiftPM + lipo..."
+  (cd "$ROOT_DIR" && swift build -c release --arch arm64 --product "$APP_NAME")
+  ARM64_BUILT="$(cd "$ROOT_DIR" && swift build -c release --arch arm64 --show-bin-path)/$APP_NAME"
+  cp "$ARM64_BUILT" "$STAGE_TMP/${APP_NAME}.arm64"
+  (cd "$ROOT_DIR" && swift build -c release --arch x86_64 --product "$APP_NAME")
+  X64_BUILT="$(cd "$ROOT_DIR" && swift build -c release --arch x86_64 --show-bin-path)/$APP_NAME"
+  cp "$X64_BUILT" "$STAGE_TMP/${APP_NAME}.x86_64"
+  lipo -create -output "$APP_BUNDLE/Contents/MacOS/$APP_NAME" "$STAGE_TMP/${APP_NAME}.arm64" "$STAGE_TMP/${APP_NAME}.x86_64"
 else
   echo "[bundle] Building release binary with SwiftPM..."
   (cd "$ROOT_DIR" && swift build -c release --product "$APP_NAME")
