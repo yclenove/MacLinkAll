@@ -1891,7 +1891,7 @@ public final class LinkManager: @unchecked Sendable {
         let currentGen = generation
         queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, self.isRunning, self.networkActive, !self.isSleeping, self.generation == currentGen else { return }
-            if self.activePeer == nil && self.activeUpgradeProbeAwaitingConfirmLocked() == nil {
+            if self.activePeer == nil && !self.hasPendingOutboundDialLocked() && self.activeUpgradeProbeAwaitingConfirmLocked() == nil {
                 self.attemptOutboundConnectLocked()
             }
         }
@@ -2065,7 +2065,7 @@ public final class LinkManager: @unchecked Sendable {
     }
 
     private func attemptOutboundConnectLocked() {
-        guard isRunning, networkActive, !isSleeping, hasValidPairingCode, deviceSigningKey != nil, effectiveLegacyMigrationLockLocked() == nil, activePeer == nil, activeUpgradeProbeAwaitingConfirmLocked() == nil else { return }
+        guard isRunning, networkActive, !isSleeping, hasValidPairingCode, deviceSigningKey != nil, effectiveLegacyMigrationLockLocked() == nil, activePeer == nil, !hasPendingOutboundDialLocked(), activeUpgradeProbeAwaitingConfirmLocked() == nil else { return }
 
         let pinned = config.pinnedInterfaceName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let explicitPin = (pinned?.isEmpty == false) ? pinned : nil
@@ -3670,7 +3670,7 @@ public final class LinkManager: @unchecked Sendable {
                 let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(entry.host), port: nwPort)
                 self.discoveredPeers[entry.peerID] = (entry.name, endpoint)
             }
-            if self.isRunning && self.networkActive && !self.isSleeping && self.activePeer == nil {
+            if self.isRunning && self.networkActive && !self.isSleeping && self.activePeer == nil && !self.hasPendingOutboundDialLocked() {
                 self.attemptOutboundConnectLocked()
             }
         }

@@ -1951,7 +1951,7 @@ struct MacLinkSelftestMain {
             badListener.newConnectionHandler = { conn in
                 badHits.mutate { $0 += 1 }
                 conn.start(queue: badQueue)
-                badQueue.asyncAfter(deadline: .now() + 0.05) {
+                badQueue.asyncAfter(deadline: .now() + 0.25) {
                     badClosedUptime.value = badClosedUptime.value ?? ProcessInfo.processInfo.systemUptime
                     conn.cancel()
                 }
@@ -2034,7 +2034,7 @@ struct MacLinkSelftestMain {
             try check(cCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Client must fail over past EOF candidate even with pending inbound (F13)")
             try check(clientConnectedOnce.wait(timeout: .now() + 2.0) == .success, "Good v3 server must receive handshakeConfirm")
             try check(badHits.value >= 1, "Atomic registration must dial bad candidate FIRST before failover (N05/#18)")
-            try check(badClosedUptime.value != nil && goodAcceptedUptime.value != nil && badClosedUptime.value! <= goodAcceptedUptime.value!, "Bad candidate cancel/EOF must precede good failover dial accept (N05/#18)")
+            try check(badClosedUptime.value != nil && goodAcceptedUptime.value != nil && badClosedUptime.value! <= goodAcceptedUptime.value!, "Bad candidate cancel/EOF must precede good failover dial accept (N05/#18): badHits=\(badHits.value), badClosed=\(String(describing: badClosedUptime.value)), goodAccepted=\(String(describing: goodAcceptedUptime.value))")
             try check(cCol.lastConnectedPeerID == goodID.peerID, "Expected failover to \(goodID.peerID), got \(cCol.lastConnectedPeerID)")
 
             // 18b (F09 + N05): Stream 16 MiB (32 chunks) large image + 4 TWO-CHUNK small clips (1 MiB = 2 chunks each, 8 small chunks)
