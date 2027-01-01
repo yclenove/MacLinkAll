@@ -1945,19 +1945,19 @@ struct MacLinkSelftestMain {
             let ((cliID, cliKey), (goodID, goodKey)) = makeSortedCryptoPair(lowName: "FailoverCli", highName: "GoodSrv")
 
             let badHits = LockedBox(0)
-            let badClosedAt = LockedBox<Date?>(nil)
+            let badClosedUptime = LockedBox<TimeInterval?>(nil)
             let badListener = try NWListener(using: .tcp, on: NWEndpoint.Port(rawValue: badPort)!)
             let badQueue = DispatchQueue(label: "test.bad.eof")
             badListener.newConnectionHandler = { conn in
                 badHits.mutate { $0 += 1 }
                 conn.start(queue: badQueue)
                 badQueue.asyncAfter(deadline: .now() + 0.05) {
+                    badClosedUptime.value = badClosedUptime.value ?? ProcessInfo.processInfo.systemUptime
                     conn.cancel()
-                    badClosedAt.value = badClosedAt.value ?? Date()
                 }
             }
-            badListener.start(queue: badQueue)
             defer { badListener.cancel() }
+            try startAndWaitListenerReady(badListener, queue: badQueue)
 
             // Raw v3 listener for good peer so we can record exact wire frame order (with transferID & chunkIndex) for strict F09 verification!
             let goodQueue = DispatchQueue(label: "test.good.v3")
@@ -1974,11 +1974,11 @@ struct MacLinkSelftestMain {
             let largeTransferID = UUID()
             let goodSessions = LockedBox<[RawV3TestPeerSession]>([])
             let clientConnectedOnce = DispatchSemaphore(value: 0)
-            let goodAcceptedAt = LockedBox<Date?>(nil)
+            let goodAcceptedUptime = LockedBox<TimeInterval?>(nil)
             let goodConfirmAt = LockedBox<Date?>(nil)
 
             goodListener.newConnectionHandler = { conn in
-                goodAcceptedAt.value = goodAcceptedAt.value ?? Date()
+                goodAcceptedUptime.value = goodAcceptedUptime.value ?? ProcessInfo.processInfo.systemUptime
                 let peerSess = RawV3TestPeerSession(conn: conn, queue: goodQueue, serverIdentity: goodID, serverKey: goodKey, pairingCode: code) { sess, frame in
                     if frame.type == .handshakeConfirm {
                         goodConfirmAt.value = goodConfirmAt.value ?? Date()
@@ -2004,8 +2004,8 @@ struct MacLinkSelftestMain {
                 goodSessions.mutate { $0.append(peerSess) }
                 peerSess.start()
             }
-            goodListener.start(queue: goodQueue)
             defer { goodListener.cancel(); goodSessions.value.forEach { $0.close() } }
+            try startAndWaitListenerReady(goodListener, queue: goodQueue)
 
             let clientPort: UInt16 = 43973
             let client = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: clientPort, pairingCode: code), deviceSigningKey: cliKey, enableBonjour: false)
@@ -2034,7 +2034,7 @@ struct MacLinkSelftestMain {
             try check(cCol.connectedSem.wait(timeout: .now() + 5.0) == .success, "Client must fail over past EOF candidate even with pending inbound (F13)")
             try check(clientConnectedOnce.wait(timeout: .now() + 2.0) == .success, "Good v3 server must receive handshakeConfirm")
             try check(badHits.value >= 1, "Atomic registration must dial bad candidate FIRST before failover (N05/#18)")
-            try check(badClosedAt.value != nil && goodAcceptedAt.value != nil && badClosedAt.value! <= goodAcceptedAt.value!, "Bad candidate cancel/EOF must precede good failover dial accept (N05/#18)")
+            try check(badClosedUptime.value != nil && goodAcceptedUptime.value != nil && badClosedUptime.value! <= goodAcceptedUptime.value!, "Bad candidate cancel/EOF must precede good failover dial accept (N05/#18)")
             try check(cCol.lastConnectedPeerID == goodID.peerID, "Expected failover to \(goodID.peerID), got \(cCol.lastConnectedPeerID)")
 
             // 18b (F09 + N05): Stream 16 MiB (32 chunks) large image + 4 TWO-CHUNK small clips (1 MiB = 2 chunks each, 8 small chunks)
@@ -2129,8 +2129,8 @@ struct MacLinkSelftestMain {
                 pingSessions.mutate { $0.append(s) }
                 s.start()
             }
-            pingListener.start(queue: pingQueue)
             defer { pingListener.cancel(); pingSessions.value.forEach { $0.close() } }
+            try startAndWaitListenerReady(pingListener, queue: pingQueue)
 
             let realSrvPort: UInt16 = 43978
             let realSrv = LinkManager(localIdentity: pSrvID, config: LinkConfig(listenPort: realSrvPort, pairingCode: pCode), deviceSigningKey: pSrvKey, enableBonjour: false)
@@ -3144,8 +3144,8 @@ struct MacLinkSelftestMain {
                 }
                 activeSess.value = s; s.start()
             }
-            listener.start(queue: q)
             defer { listener.cancel(); activeSess.value?.close() }
+            try startAndWaitListenerReady(listener, queue: q)
 
             let cli = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: port + 1, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: port), deviceSigningKey: cliKey, enableBonjour: false)
             let cCol = SyncCollector()
