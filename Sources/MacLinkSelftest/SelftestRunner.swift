@@ -413,24 +413,45 @@ private func makeSyntheticJPEG(width: Int = 64, height: Int = 48) throws -> Data
     return out as Data
 }
 
-private func waitListenerReady(_ listener: NWListener, timeout: TimeInterval = 3.0) throws {
+private func startAndWaitListenerReady(_ listener: NWListener, queue: DispatchQueue, timeout: TimeInterval = 5.0) throws {
+    final class ListenerStateLatch: @unchecked Sendable {
+        private let lock = NSLock()
+        private var signaled = false
+        private var err: String?
+
+        func complete(error: String? = nil) -> Bool {
+            lock.withLock {
+                guard !signaled else { return false }
+                signaled = true
+                err = error
+                return true
+            }
+        }
+
+        var errorMessage: String? { lock.withLock { err } }
+    }
+
     let sem = DispatchSemaphore(value: 0)
-    let failedBox = LockedBox<String?>(nil)
+    let latch = ListenerStateLatch()
     listener.stateUpdateHandler = { state in
         switch state {
         case .ready:
-            sem.signal()
+            if latch.complete(error: nil) { sem.signal() }
         case .failed(let err):
-            failedBox.value = err.localizedDescription
-            sem.signal()
+            if latch.complete(error: err.localizedDescription) { sem.signal() }
+        case .cancelled:
+            if latch.complete(error: "cancelled") { sem.signal() }
         default:
             break
         }
     }
+    listener.start(queue: queue)
     guard sem.wait(timeout: .now() + timeout) == .success else {
+        listener.cancel()
         throw TestFailure(message: "Test NWListener failed to become ready within \(timeout)s")
     }
-    if let err = failedBox.value {
+    if let err = latch.errorMessage {
+        listener.cancel()
         throw TestFailure(message: "Test NWListener failed: \(err)")
     }
 }
@@ -2185,10 +2206,9 @@ struct MacLinkSelftestMain {
                 sessP.value = s; s.start()
             }
             _ = sendConfirmErr
-            listenerA.start(queue: q); listenerP.start(queue: q)
-            try waitListenerReady(listenerA)
-            try waitListenerReady(listenerP)
             defer { listenerA.cancel(); listenerP.cancel(); sessA.value?.close(); sessP.value?.close() }
+            try startAndWaitListenerReady(listenerA, queue: q)
+            try startAndWaitListenerReady(listenerP, queue: q)
 
             let cli = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: 43983, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: portA), deviceSigningKey: cliKey, enableBonjour: false)
             let cCol = SyncCollector()
@@ -2299,9 +2319,9 @@ struct MacLinkSelftestMain {
                 }
                 sessP3.value = s; s.start()
             }
-            listenerP2.start(queue: q); listenerP3.start(queue: q)
-            try waitListenerReady(listenerP2); try waitListenerReady(listenerP3)
             defer { listenerP2.cancel(); listenerP3.cancel(); sessP2.value?.close(); sessP3.value?.close() }
+            try startAndWaitListenerReady(listenerP2, queue: q)
+            try startAndWaitListenerReady(listenerP3, queue: q)
 
             guard let txID2 = cli.startUpgradeProbeForTesting(targetPeerID: srvID.peerID, host: "127.0.0.1", port: portP2) else {
                 throw TestFailure(message: "Failed to start probe P2")
@@ -2359,9 +2379,8 @@ struct MacLinkSelftestMain {
                 }
                 sessP4.value = s; s.start()
             }
-            listenerP4.start(queue: q)
-            try waitListenerReady(listenerP4)
             defer { listenerP4.cancel(); sessP4.value?.close() }
+            try startAndWaitListenerReady(listenerP4, queue: q)
 
             guard let txID4 = cli.startUpgradeProbeForTesting(targetPeerID: srvID.peerID, host: "127.0.0.1", port: portP4) else {
                 throw TestFailure(message: "Failed to start probe P4")
@@ -2429,9 +2448,8 @@ struct MacLinkSelftestMain {
                 }
                 sessP5.value = s; s.start()
             }
-            listenerP5.start(queue: q)
-            try waitListenerReady(listenerP5)
             defer { listenerP5.cancel(); sessP5.value?.close() }
+            try startAndWaitListenerReady(listenerP5, queue: q)
 
             guard let txID5 = cli.startUpgradeProbeForTesting(targetPeerID: srvID.peerID, host: "127.0.0.1", port: portP5) else {
                 throw TestFailure(message: "Failed to start probe P5")
@@ -2493,9 +2511,8 @@ struct MacLinkSelftestMain {
                 }
                 sessP6.value = s; s.start()
             }
-            listenerP6.start(queue: q)
-            try waitListenerReady(listenerP6)
             defer { listenerP6.cancel(); sessP6.value?.close() }
+            try startAndWaitListenerReady(listenerP6, queue: q)
 
             let m64ID = UUID()
             let m64Offer = ClipOfferPayload(transferID: m64ID, originPeerID: srvID.peerID, kind: .image, sha256: String(repeating: "0", count: 64), totalBytes: 64 * 1024 * 1024, chunkCount: 128, isConcealed: true, mimeHint: "image/png", summary: "j02-mem64")
@@ -2561,9 +2578,8 @@ struct MacLinkSelftestMain {
                 }
                 sessP7.value = s; s.start()
             }
-            listenerP7.start(queue: q)
-            try waitListenerReady(listenerP7)
             defer { listenerP7.cancel(); sessP7.value?.close() }
+            try startAndWaitListenerReady(listenerP7, queue: q)
             guard let txID7 = cli.startUpgradeProbeForTesting(targetPeerID: srvID.peerID, host: "127.0.0.1", port: portP7) else {
                 throw TestFailure(message: "Failed to start probe P7")
             }
@@ -2637,9 +2653,9 @@ struct MacLinkSelftestMain {
                 }
                 sessP8.value = s; s.start()
             }
-            listenerA8.start(queue: q); listenerP8.start(queue: q)
-            try waitListenerReady(listenerA8); try waitListenerReady(listenerP8)
             defer { listenerA8.cancel(); listenerP8.cancel(); sessA8.value?.close(); sessP8.value?.close() }
+            try startAndWaitListenerReady(listenerA8, queue: q)
+            try startAndWaitListenerReady(listenerP8, queue: q)
 
             let cli8 = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: 44012, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: portA8), deviceSigningKey: cliKey, enableBonjour: false)
             let c8Col = SyncCollector()
@@ -3603,9 +3619,8 @@ struct MacLinkSelftestMain {
                 }
                 sess2.value = s; s.start()
             }
-            listener2.start(queue: q2)
-            try waitListenerReady(listener2)
             defer { listener2.cancel(); sess2.value?.close() }
+            try startAndWaitListenerReady(listener2, queue: q2)
 
             let cli2 = LinkManager(localIdentity: cliID, config: LinkConfig(listenPort: 44025, pairingCode: code, manualPeerHost: "127.0.0.1", manualPeerPort: port2), deviceSigningKey: cliKey, enableBonjour: false)
             let c2Col = SyncCollector()
