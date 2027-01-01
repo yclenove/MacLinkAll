@@ -248,13 +248,14 @@ final class MacLinkProtocolTests: XCTestCase {
         coord.updateConfig(ControlBridgeConfig(enabled: true))
         coord.syncForTesting()
         XCTAssertTrue(coord.localCapability.hardwareBridgeReady)
+        let restoreBeforeEsc = drv.state.1
         XCTAssertTrue(coord.toggleRemoteControlNow())
         XCTAssertEqual(coord.currentRole, .controllingRemote(peerID: "pk-peer01"))
         XCTAssertTrue(coord.handleCapturedInputEvent(.keyDown(cgKeyCode: 0x35, flags: [.maskControl, .maskAlternate, .maskCommand])))
         coord.syncForTesting()
         XCTAssertEqual(coord.currentRole, .idle)
         XCTAssertFalse(drv.state.0)
-        XCTAssertEqual(drv.state.1, 1)
+        XCTAssertEqual(drv.state.1, restoreBeforeEsc + 1)
 
         // Verify receiver silence releases held inputs ONCE (no 16ms spam) and exits to .idle at >=5s
         coord.handleIncomingMessage(.sessionEnter(edge: .right, normalizedPos: 5000), fromPeerID: "pk-peer01")
